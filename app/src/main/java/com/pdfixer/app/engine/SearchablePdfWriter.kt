@@ -280,6 +280,34 @@ object PreviewBuilder {
         )
     }
 
+    /** Builds a preview for an AI fix applied to the whole document text. */
+    fun forDocumentClean(
+        pages: List<PdfPage>,
+        fixedText: String,
+        title: String,
+        explanation: String,
+        sourceLabel: String,
+    ): PendingPreview {
+        val newPages = DocumentTextCodec.applyToPages(pages, fixedText)
+        val changes = ArrayList<PagePreview>()
+        for (position in pages.indices) {
+            val before = pages[position].text()
+            val after = newPages[position].text()
+            if (before != after) {
+                changes += PagePreview(pages[position].index, before, after)
+            }
+        }
+        return PendingPreview(
+            title = title,
+            explanation = explanation,
+            kind = PreviewKind.DOCUMENT_CLEAN,
+            sourceLabel = sourceLabel,
+            pageChanges = changes,
+            totalReplacements = changes.size,
+            cleanedDocumentText = fixedText,
+        )
+    }
+
     fun forPageClean(
         page: PdfPage,
         cleanedLines: List<String>,

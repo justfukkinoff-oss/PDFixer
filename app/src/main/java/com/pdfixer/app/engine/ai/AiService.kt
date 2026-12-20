@@ -41,6 +41,17 @@ interface AiService {
         settings: AiSettings,
         apiKey: String,
     ): List<String>
+
+    /** Fixes a block of OCR text using the user's own plain-English instruction. */
+    suspend fun fixText(
+        text: String,
+        instruction: String,
+        settings: AiSettings,
+        apiKey: String,
+    ): String
+
+    /** Sends a tiny request to check the endpoint, model and key. */
+    suspend fun testConnection(settings: AiSettings, apiKey: String): String
 }
 
 class OpenAiCompatibleAiService(
@@ -83,6 +94,38 @@ class OpenAiCompatibleAiService(
             imageJpeg = pageImageJpeg,
         )
         return AiRuleParser.parseCleanedLines(reply)
+    }
+
+    override suspend fun fixText(
+        text: String,
+        instruction: String,
+        settings: AiSettings,
+        apiKey: String,
+    ): String {
+        val userText = buildString {
+            append("What to fix: ").append(instruction.trim()).append("\n\n")
+            append("Text to fix:\n\n")
+            append(text)
+        }
+        val reply = chat(
+            settings = settings,
+            apiKey = apiKey,
+            systemPrompt = FIX_TEXT_SYSTEM_PROMPT,
+            userText = userText,
+            imageJpeg = null,
+        )
+        return AiRuleParser.parseCleanedText(reply)
+    }
+
+    override suspend fun testConnection(settings: AiSettings, apiKey: String): String {
+        val reply = chat(
+            settings = settings,
+            apiKey = apiKey,
+            systemPrompt = "You are a connection test. Reply with the single word OK.",
+            userText = "Reply OK.",
+            imageJpeg = null,
+        )
+        return reply.trim().take(120).ifEmpty { "OK" }
     }
 
     private suspend fun chat(
@@ -262,6 +305,13 @@ class OpenAiCompatibleAiService(
             Fix broken words, line-break hyphens, extra spaces, ligatures, punctuation, and obvious OCR mistakes.
             Keep the original language, meaning, and paragraph breaks. Do not summarize, translate, add facts, or answer questions in the text.
             If an attached page image is available, use it only to read unclear words from the same page.
+        """.trimIndent()
+
+        private val FIX_TEXT_SYSTEM_PROMPT = """
+            You fix OCR text from PDF pages. Follow the user's instruction exactly.
+            Keep the original language, meaning, and line order. Do not summarize, translate, add commentary, or answer questions.
+            Keep lines that look like === PAGE 2 === unchanged, because they mark page breaks.
+            Reply with ONLY the fixed text. Do not use markdown fences or add notes.
         """.trimIndent()
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()

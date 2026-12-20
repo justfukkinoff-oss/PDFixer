@@ -2,6 +2,8 @@ package com.pdfixer.app.ui
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -17,11 +19,12 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -45,11 +48,16 @@ import java.net.URL
  * until Save. The ViewModel encrypts it with Android Keystore and never puts it
  * into the UI state or a draft file.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AiSettingsDialog(
     settings: AiSettings,
     onDismiss: () -> Unit,
     onSave: (endpoint: String, model: String, apiKey: String?, removeKey: Boolean) -> Unit,
+    testing: Boolean = false,
+    testStatus: String? = null,
+    onTest: ((endpoint: String, model: String, apiKey: String?) -> Unit)? = null,
+    onClearTest: () -> Unit = {},
 ) {
     var endpoint by remember { mutableStateOf(settings.endpoint) }
     var model by remember { mutableStateOf(settings.model) }
@@ -76,34 +84,45 @@ fun AiSettingsDialog(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    AssistChip(
-                        onClick = {
-                            endpoint = AiSettings.DEFAULT_ENDPOINT
-                            model = AiSettings.DEFAULT_MODEL
-                            localError = null
-                        },
-                        label = { Text("OpenAI preset") },
-                    )
-                    AssistChip(
-                        onClick = {
-                            endpoint = AiSettings.OPENROUTER_ENDPOINT
-                            model = AiSettings.OPENROUTER_MODEL
-                            localError = null
-                        },
-                        label = { Text("OpenRouter preset") },
-                    )
+                Text(
+                    text = "Choose a provider",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    for (preset in AiSettings.PROVIDERS) {
+                        val selected = endpoint.trim().equals(preset.endpoint, ignoreCase = true) &&
+                            model.trim() == preset.model
+                        FilterChip(
+                            selected = selected,
+                            onClick = {
+                                endpoint = preset.endpoint
+                                model = preset.model
+                                localError = null
+                                onClearTest()
+                            },
+                            label = { Text(preset.name) },
+                        )
+                    }
                 }
+                Text(
+                    text = "Any other OpenAI-compatible provider works too: type its endpoint and model below.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 OutlinedTextField(
                     value = endpoint,
-                    onValueChange = { endpoint = it; localError = null },
+                    onValueChange = { endpoint = it; localError = null; onClearTest() },
                     label = { Text("Endpoint URL (https)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = model,
-                    onValueChange = { model = it; localError = null },
+                    onValueChange = { model = it; localError = null; onClearTest() },
                     label = { Text("Model name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -159,6 +178,36 @@ fun AiSettingsDialog(
                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                             )
                         }
+                    }
+                }
+                if (onTest != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val cleanEndpoint = endpoint.trim()
+                            val cleanModel = model.trim()
+                            val url = runCatching { URL(cleanEndpoint) }.getOrNull()
+                            localError = when {
+                                url == null || url.protocol != "https" || url.host.isNullOrBlank() ->
+                                    "Enter a valid https:// endpoint URL."
+                                cleanModel.isEmpty() -> "Enter a model name."
+                                apiKey.isBlank() && !settings.hasKey -> "Paste your API key first."
+                                else -> null
+                            }
+                            if (localError == null) {
+                                onTest(cleanEndpoint, cleanModel, apiKey.takeIf { it.isNotBlank() })
+                            }
+                        },
+                        enabled = !testing,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (testing) "Testing connection…" else "Test connection")
+                    }
+                    testStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (status.startsWith("Connection works")) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error,
+                        )
                     }
                 }
                 localError?.let { error ->

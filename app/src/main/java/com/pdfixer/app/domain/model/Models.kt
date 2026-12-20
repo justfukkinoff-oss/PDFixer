@@ -109,7 +109,7 @@ data class SavedRule(
     val enabled: Boolean = true,
 )
 
-enum class PreviewKind { RULES, PAGE_CLEAN }
+enum class PreviewKind { RULES, PAGE_CLEAN, DOCUMENT_CLEAN }
 
 data class PagePreview(
     val pageIndex: Int,
@@ -133,6 +133,7 @@ data class PendingPreview(
     val cleanedLines: List<String> = emptyList(),
     val pageIndex: Int? = null,
     val saveCandidate: RuleRecipe? = null,
+    val cleanedDocumentText: String = "",
 )
 
 enum class ExportFormat(val label: String, val mimeType: String, val extension: String) {
@@ -172,13 +173,37 @@ data class AiSettings(
     val model: String = DEFAULT_MODEL,
     val hasKey: Boolean = false,
 ) {
+    val providerName: String
+        get() = PROVIDERS.firstOrNull { it.endpoint.equals(endpoint.trim(), ignoreCase = true) }?.name ?: "Custom provider"
+
     companion object {
         const val DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
         const val DEFAULT_MODEL = "gpt-4o-mini"
         const val OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
         const val OPENROUTER_MODEL = "openai/gpt-4o-mini"
+
+        /** Built-in OpenAI-compatible providers. The user can still type any other endpoint. */
+        val PROVIDERS = listOf(
+            AiProviderPreset("OpenAI", DEFAULT_ENDPOINT, DEFAULT_MODEL),
+            AiProviderPreset("OpenRouter", OPENROUTER_ENDPOINT, OPENROUTER_MODEL),
+            AiProviderPreset("Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "gemini-2.5-flash"),
+            AiProviderPreset("Anthropic Claude", "https://api.anthropic.com/v1/chat/completions", "claude-sonnet-4-5"),
+            AiProviderPreset("Groq", "https://api.groq.com/openai/v1/chat/completions", "llama-3.3-70b-versatile"),
+            AiProviderPreset("xAI Grok", "https://api.x.ai/v1/chat/completions", "grok-4-fast"),
+            AiProviderPreset("DeepSeek", "https://api.deepseek.com/chat/completions", "deepseek-chat"),
+            AiProviderPreset("Mistral AI", "https://api.mistral.ai/v1/chat/completions", "mistral-small-latest"),
+            AiProviderPreset("NVIDIA NIM", "https://integrate.api.nvidia.com/v1/chat/completions", "meta/llama-3.3-70b-instruct"),
+            AiProviderPreset("Together AI", "https://api.together.xyz/v1/chat/completions", "meta-llama/Llama-3.3-70B-Instruct-Turbo"),
+            AiProviderPreset("Cerebras", "https://api.cerebras.ai/v1/chat/completions", "gpt-oss-120b"),
+        )
     }
 }
+
+data class AiProviderPreset(
+    val name: String,
+    val endpoint: String,
+    val model: String,
+)
 
 /** Saved to disk for draft recovery. */
 data class ProjectDraft(
