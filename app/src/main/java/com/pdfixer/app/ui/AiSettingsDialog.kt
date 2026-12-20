@@ -8,18 +8,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +63,11 @@ fun AiSettingsDialog(
     testStatus: String? = null,
     onTest: ((endpoint: String, model: String, apiKey: String?) -> Unit)? = null,
     onClearTest: () -> Unit = {},
+    models: List<String> = emptyList(),
+    fetchingModels: Boolean = false,
+    modelsStatus: String? = null,
+    onFetchModels: ((endpoint: String, apiKey: String?) -> Unit)? = null,
+    onClearModels: () -> Unit = {},
 ) {
     var endpoint by remember { mutableStateOf(settings.endpoint) }
     var model by remember { mutableStateOf(settings.model) }
@@ -115,7 +125,7 @@ fun AiSettingsDialog(
                 )
                 OutlinedTextField(
                     value = endpoint,
-                    onValueChange = { endpoint = it; localError = null; onClearTest() },
+                    onValueChange = { endpoint = it; localError = null; onClearTest(); onClearModels() },
                     label = { Text("Endpoint URL (https)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
@@ -127,6 +137,108 @@ fun AiSettingsDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                if (onFetchModels != null) {
+                    OutlinedButton(
+                        onClick = {
+                            val cleanEndpoint = endpoint.trim()
+                            val url = runCatching { URL(cleanEndpoint) }.getOrNull()
+                            localError = when {
+                                url == null || url.protocol != "https" || url.host.isNullOrBlank() ->
+                                    "Enter a valid https:// endpoint URL first."
+                                else -> null
+                            }
+                            if (localError == null) {
+                                onClearModels()
+                                onFetchModels(cleanEndpoint, apiKey.takeIf { it.isNotBlank() })
+                            }
+                        },
+                        enabled = !fetchingModels,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (fetchingModels) "Loading models…" else "Fetch model list")
+                    }
+                    if (fetchingModels) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "Asking the provider for its models…",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                    modelsStatus?.let { status ->
+                        Text(
+                            text = status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (models.isNotEmpty()) {
+                        var modelSearch by remember(models) { mutableStateOf("") }
+                        OutlinedTextField(
+                            value = modelSearch,
+                            onValueChange = { modelSearch = it },
+                            label = { Text("Search models") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        val shownModels = remember(models, modelSearch) {
+                            if (modelSearch.isBlank()) {
+                                models
+                            } else {
+                                models.filter { it.contains(modelSearch.trim(), ignoreCase = true) }
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 220.dp)
+                                .verticalScroll(rememberScrollState()),
+                        ) {
+                            if (shownModels.isEmpty()) {
+                                Text(
+                                    text = "No models match that search.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            for (name in shownModels.take(60)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            model = name
+                                            localError = null
+                                            onClearTest()
+                                        }
+                                        .padding(horizontal = 4.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(name, style = MaterialTheme.typography.bodyMedium)
+                                    Spacer(Modifier.weight(1f))
+                                    if (model.trim() == name) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Selected",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+                                HorizontalDivider()
+                            }
+                            if (shownModels.size > 60) {
+                                Text(
+                                    text = "…and ${shownModels.size - 60} more. Type more of the name to narrow the list.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
                     value = apiKey,
                     onValueChange = { apiKey = it; localError = null },
