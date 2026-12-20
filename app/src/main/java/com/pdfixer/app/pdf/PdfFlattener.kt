@@ -95,7 +95,7 @@ class PdfFlattener(private val contentResolver: ContentResolver) {
                 currentCoroutineContext().ensureActive()
                 val page = renderer.openPage(index)
                 try {
-                    val (width, height) = CoordinateMapper.bitmapSizeForDpi(page.width.toFloat(), page.height.toFloat(), safeDpi)
+                    val (width, height) = CoordinateMapper.bitmapSizeForOcr(page.width.toFloat(), page.height.toFloat(), safeDpi)
                     val bitmap = try {
                         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
                     } catch (e: OutOfMemoryError) {

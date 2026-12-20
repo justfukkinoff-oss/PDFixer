@@ -81,6 +81,23 @@ object AiRuleParser {
 
     /** Extracts and tidies a cleaned text block from a plain-text AI reply. */
     fun parseCleanedText(content: String): String {
+        val text = stripFencesAndTrim(content)
+        if (text.isEmpty()) {
+            throw AiException("The AI returned an empty page. Nothing was changed.")
+        }
+        return text
+    }
+
+    /** Extracts and tidies a detailed page description from an AI reply. */
+    fun parseDescription(content: String): String {
+        val text = stripFencesAndTrim(content)
+        if (text.isEmpty()) {
+            throw AiException("The AI returned an empty description. Nothing was changed.")
+        }
+        return text
+    }
+
+    private fun stripFencesAndTrim(content: String): String {
         var text = content.trim()
         if (text.startsWith("```")) {
             text = text.substringAfter('\n', "").trimEnd()
@@ -95,9 +112,7 @@ object AiRuleParser {
             .map { it.trimEnd() }
             .dropWhile { it.isBlank() }
             .dropLastWhile { it.isBlank() }
-        if (lines.isEmpty() || lines.all { it.isBlank() }) {
-            throw AiException("The AI returned an empty page. Nothing was changed.")
-        }
+        if (lines.isEmpty()) return ""
         return lines.joinToString("\n")
     }
 

@@ -308,6 +308,38 @@ object PreviewBuilder {
         )
     }
 
+    /** Builds a preview for AI descriptions added to photo or diagram pages. */
+    fun forPhotoDescriptions(
+        pages: List<PdfPage>,
+        descriptions: Map<Int, String>,
+        title: String,
+        explanation: String,
+        sourceLabel: String,
+    ): PendingPreview {
+        val changes = ArrayList<PagePreview>()
+        val applied = LinkedHashMap<Int, String>()
+        for (page in pages) {
+            val description = descriptions[page.index]?.trim().orEmpty()
+            if (description.isEmpty()) continue
+            val newPage = PhotoDescriptions.apply(page, description)
+            val before = page.text()
+            val after = newPage.text()
+            if (after != before) {
+                changes += PagePreview(page.index, before, after)
+                applied[page.index] = description
+            }
+        }
+        return PendingPreview(
+            title = title,
+            explanation = explanation,
+            kind = PreviewKind.PHOTO_DESCRIPTIONS,
+            sourceLabel = sourceLabel,
+            pageChanges = changes,
+            totalReplacements = changes.size,
+            photoDescriptions = applied,
+        )
+    }
+
     fun forPageClean(
         page: PdfPage,
         cleanedLines: List<String>,

@@ -6,15 +6,18 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -25,6 +28,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -43,6 +47,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -80,6 +85,10 @@ internal fun SourceTag(text: String, modifier: Modifier = Modifier) {
 /**
  * Mandatory before/after preview for natural-language rules, saved rules, and
  * AI suggestions. "Apply changes" is the only path that edits the document.
+ *
+ * The dialog draws edge to edge, so it applies the safe-drawing insets itself.
+ * The header and the Cancel / Apply buttons stay fixed above the navigation bar
+ * while the explanation and diff cards scroll between them.
  */
 @Composable
 fun PreviewDialog(
@@ -95,16 +104,23 @@ fun PreviewDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .systemBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
@@ -121,73 +137,90 @@ fun PreviewDialog(
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Rounded.Close, contentDescription = "Close preview")
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    text = preview.explanation,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(10.dp))
-                Surface(
-                    color = if (hasChanges) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceVariant,
-                    shape = RoundedCornerShape(14.dp),
-                ) {
-                    Row(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = if (hasChanges) Icons.Rounded.AutoFixHigh else Icons.Rounded.Info,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (hasChanges) {
-                                "Nothing has changed yet. ${preview.totalReplacements} $changeWord on ${preview.pageChanges.size} $pageWord. Check the diff, then tap Apply changes."
-                            } else {
-                                "No changes found. Nothing will be changed."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
+                HorizontalDivider()
 
-                if (hasChanges) {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    item(key = "summary") {
+                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(
+                                text = preview.explanation,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Surface(
+                                color = if (hasChanges) {
+                                    MaterialTheme.colorScheme.secondaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = if (hasChanges) Icons.Rounded.AutoFixHigh else Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = if (hasChanges) {
+                                            "Nothing has changed yet. ${preview.totalReplacements} $changeWord on ${preview.pageChanges.size} $pageWord. Check the diff, then tap Apply changes."
+                                        } else {
+                                            "No changes found. Nothing will be changed."
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (hasChanges) {
                         items(preview.pageChanges, key = { it.pageIndex }) { change ->
                             PageDiffCard(change)
                         }
-                        item { Spacer(Modifier.height(2.dp)) }
-                    }
-                } else {
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "The text already looks clean for this fix.",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
+                    } else {
+                        item(key = "no_changes") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "The text already looks clean for this fix.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
                     }
                 }
 
-                Spacer(Modifier.height(8.dp))
                 Surface(
-                    tonalElevation = 2.dp,
-                    shape = RoundedCornerShape(18.dp),
+                    tonalElevation = 3.dp,
                     color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                    ) {
                         if (canSaveRule) {
                             Row(
                                 modifier = Modifier
@@ -198,7 +231,7 @@ fun PreviewDialog(
                             ) {
                                 Checkbox(checked = saveRules, onCheckedChange = { saveRules = it })
                                 Spacer(Modifier.width(4.dp))
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text("Also save to my rules", style = MaterialTheme.typography.labelLarge)
                                     Text(
                                         text = "Reuse this fix later from the Saved rules drawer.",

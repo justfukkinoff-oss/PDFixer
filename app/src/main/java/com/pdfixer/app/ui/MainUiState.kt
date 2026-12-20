@@ -37,6 +37,7 @@ data class UiState(
     val editorText: String = "",
     val aiFixInstruction: String = "",
     val aiFixError: String? = null,
+    val photoDescribeError: String? = null,
     val aiTesting: Boolean = false,
     val aiTestStatus: String? = null,
     val canUndo: Boolean = false,

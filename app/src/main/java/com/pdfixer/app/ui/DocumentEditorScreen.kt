@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -85,6 +87,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.pdfixer.app.domain.model.ExportFormat
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.ProgressInfo
+import com.pdfixer.app.engine.PhotoDescriptions
 
 /**
  * Clean, full-screen document editor.
@@ -106,6 +109,7 @@ fun DocumentEditorScreen(
     var showAiFix by remember { mutableStateOf(false) }
     var showStartOverConfirm by remember { mutableStateOf(false) }
     var showPageImage by remember { mutableStateOf(false) }
+    var showPhotoDescribe by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
 
     val pdfExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
@@ -135,7 +139,16 @@ fun DocumentEditorScreen(
     }
 
     LaunchedEffect(state.pendingPreview) {
-        if (state.pendingPreview != null) showAiFix = false
+        if (state.pendingPreview != null) {
+            showAiFix = false
+            showPhotoDescribe = false
+        }
+    }
+
+    fun openPhotoDescribe() {
+        viewModel.clearPhotoDescribeError()
+        showAiFix = false
+        showPhotoDescribe = true
     }
 
     val pageWord = if (state.pages.size == 1) "page" else "pages"
@@ -187,6 +200,14 @@ fun DocumentEditorScreen(
                                 onClick = {
                                     menuOpen = false
                                     showPageImage = true
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Describe photo pages (AI)") },
+                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                                onClick = {
+                                    menuOpen = false
+                                    openPhotoDescribe()
                                 },
                             )
                             DropdownMenuItem(
@@ -311,6 +332,19 @@ fun DocumentEditorScreen(
                 showAiFix = false
                 showAiSettings = true
             },
+            onOpenPhotoDescribe = { openPhotoDescribe() },
+        )
+    }
+
+    if (showPhotoDescribe) {
+        DescribePhotosDialog(
+            state = state,
+            viewModel = viewModel,
+            onDismiss = { showPhotoDescribe = false },
+            onOpenSettings = {
+                showPhotoDescribe = false
+                showAiSettings = true
+            },
         )
     }
 
@@ -405,6 +439,7 @@ private fun AiFixDialog(
     viewModel: MainViewModel,
     onDismiss: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenPhotoDescribe: () -> Unit,
 ) {
     val busy = state.aiBusyLabel != null
     val suggestions = listOf(
@@ -458,6 +493,20 @@ private fun AiFixDialog(
                         )
                     }
                 }
+                OutlinedButton(
+                    onClick = onOpenPhotoDescribe,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Describe photo pages with AI")
+                }
+                Text(
+                    text = "For pages with a photo or diagram and little or no text. Sends the chosen page images to your provider and adds the description as invisible searchable text.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(14.dp),
@@ -516,6 +565,175 @@ private fun AiFixDialog(
                     enabled = !busy && state.aiFixInstruction.isNotBlank() && state.pages.isNotEmpty(),
                 ) {
                     Text(if (busy) "Fixing…" else "Fix with AI")
+                }
+            } else {
+                Button(onClick = onOpenSettings) { Text("Open AI settings") }
+            }
+        },
+        dismissButton = {
+            if (busy) {
+                TextButton(onClick = viewModel::cancelAiFix) { Text("Cancel") }
+            } else {
+                TextButton(onClick = onDismiss) { Text("Close") }
+            }
+        },
+    )
+}
+
+@Composable
+private fun DescribePhotosDialog(
+    state: UiState,
+    viewModel: MainViewModel,
+    onDismiss: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val busy = state.aiBusyLabel != null
+    val photoLike = remember(state.pages) {
+        state.pages.filter { PhotoDescriptions.looksLikePhotoPage(it) }.map { it.index }.toSet()
+    }
+    val snippets = remember(state.pages) {
+        state.pages.associate { page ->
+            page.index to page.text().replace(Regex("\\s+"), " ").trim()
+        }
+    }
+    var selected by remember(state.pages) { mutableStateOf(photoLike) }
+    var instruction by remember { mutableStateOf(PhotoDescriptions.DEFAULT_PROMPT) }
+
+    AlertDialog(
+        onDismissRequest = { if (!busy) onDismiss() },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Describe photo pages")
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    text = "Send page images to your AI provider and ask for a detailed description. The description is added as invisible searchable text over the page image. The image itself does not change.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                androidx.compose.material3.OutlinedTextField(
+                    value = instruction,
+                    onValueChange = { instruction = it },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("What should the AI describe?") },
+                    minLines = 3,
+                    maxLines = 6,
+                )
+                Text(
+                    text = if (photoLike.isEmpty()) {
+                        "No mostly-empty pages found. Pick the pages to describe:"
+                    } else {
+                        "Pages with little or no text are selected. Pick any page:"
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                for (page in state.pages) {
+                    val checked = page.index in selected
+                    val snippet = snippets[page.index].orEmpty()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !busy) {
+                                selected = if (checked) selected - page.index else selected + page.index
+                            }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { nowChecked ->
+                                selected = if (nowChecked) selected + page.index else selected - page.index
+                            },
+                            enabled = !busy,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Page ${page.index}" + if (page.index in photoLike) " · photo / diagram" else "",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (snippet.isEmpty()) {
+                                    "No OCR text"
+                                } else {
+                                    snippet.take(90) + if (snippet.length > 90) "…" else ""
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                        Text(
+                            text = if (state.aiSettings.hasKey) {
+                                "Provider: ${state.aiSettings.providerName} · ${state.aiSettings.model}"
+                            } else {
+                                "No AI key saved yet"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        Text(
+                            text = "Requires a model that can read images. Text-only models return an error. Only the selected page images go to this provider.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        TextButton(onClick = onOpenSettings) {
+                            Text(if (state.aiSettings.hasKey) "Change provider, model, or key" else "Add an API key")
+                        }
+                    }
+                }
+                if (busy) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = state.aiBusyLabel ?: "Working…",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                state.photoDescribeError?.let { error ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(12.dp),
+                    ) {
+                        Text(
+                            text = error,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (state.aiSettings.hasKey) {
+                Button(
+                    onClick = { viewModel.startPhotoDescribe(selected.toList(), instruction) },
+                    enabled = !busy && selected.isNotEmpty() && instruction.isNotBlank() && state.pages.isNotEmpty(),
+                ) {
+                    Text(if (busy) "Describing…" else "Describe selected")
                 }
             } else {
                 Button(onClick = onOpenSettings) { Text("Open AI settings") }

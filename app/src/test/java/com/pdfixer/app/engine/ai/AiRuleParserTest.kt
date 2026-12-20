@@ -121,6 +121,17 @@ class AiRuleParserTest {
     }
 
     @Test
+    fun descriptionStripsCodeFencesAndRejectsEmptyReplies() {
+        val reply = "```text\n\nA person standing in a room.\n\nA window is behind them.  \n```"
+        assertEquals(
+            "A person standing in a room.\n\nA window is behind them.",
+            AiRuleParser.parseDescription(reply),
+        )
+        assertThrows(AiException::class.java) { AiRuleParser.parseDescription("  \n\n ") }
+        assertThrows(AiException::class.java) { AiRuleParser.parseDescription("```\n```") }
+    }
+
+    @Test
     fun extractionKeepsNestedArraysInRuleJson() {
         val reply = """prefix [{"find":"[a-z]+","replacement":"x"}] suffix"""
         val extracted = AiRuleParser.extractJsonArray(reply)

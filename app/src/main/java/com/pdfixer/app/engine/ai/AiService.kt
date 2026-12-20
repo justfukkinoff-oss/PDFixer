@@ -50,6 +50,14 @@ interface AiService {
         apiKey: String,
     ): String
 
+    /** Sends one page image to a vision-capable model and returns a detailed description. */
+    suspend fun describeImage(
+        pageImageJpeg: ByteArray,
+        instruction: String,
+        settings: AiSettings,
+        apiKey: String,
+    ): String
+
     /** Sends a tiny request to check the endpoint, model and key. */
     suspend fun testConnection(settings: AiSettings, apiKey: String): String
 }
@@ -115,6 +123,27 @@ class OpenAiCompatibleAiService(
             imageJpeg = null,
         )
         return AiRuleParser.parseCleanedText(reply)
+    }
+
+    override suspend fun describeImage(
+        pageImageJpeg: ByteArray,
+        instruction: String,
+        settings: AiSettings,
+        apiKey: String,
+    ): String {
+        val userText = buildString {
+            append("Look at the attached page image.\n\n")
+            append("What to describe: ")
+            append(instruction.trim().ifEmpty { "Describe the page in detail." }.take(MAX_DESCRIBE_INSTRUCTION_CHARS))
+        }
+        val reply = chat(
+            settings = settings,
+            apiKey = apiKey,
+            systemPrompt = DESCRIBE_SYSTEM_PROMPT,
+            userText = userText,
+            imageJpeg = pageImageJpeg,
+        )
+        return AiRuleParser.parseDescription(reply)
     }
 
     override suspend fun testConnection(settings: AiSettings, apiKey: String): String {
@@ -286,6 +315,7 @@ class OpenAiCompatibleAiService(
     companion object {
         private const val MAX_SAMPLE_CHARS = 6000
         private const val MAX_PAGE_CHARS = 12000
+        private const val MAX_DESCRIBE_INSTRUCTION_CHARS = 2000
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private val RULE_SYSTEM_PROMPT = """
@@ -312,6 +342,13 @@ class OpenAiCompatibleAiService(
             Keep the original language, meaning, and line order. Do not summarize, translate, add commentary, or answer questions.
             Keep lines that look like === PAGE 2 === unchanged, because they mark page breaks.
             Reply with ONLY the fixed text. Do not use markdown fences or add notes.
+        """.trimIndent()
+
+        private val DESCRIBE_SYSTEM_PROMPT = """
+            You describe one PDF page image in detail. Follow the user's instruction about what to include.
+            Describe the main subjects, people, setting, objects, actions, layout, diagrams, charts, and visible text.
+            Be factual and specific. Do not guess identities, private details, or facts that are not visible.
+            Do not answer questions or add commentary. Reply with ONLY the description as plain text, without markdown fences, headings, or notes.
         """.trimIndent()
 
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()

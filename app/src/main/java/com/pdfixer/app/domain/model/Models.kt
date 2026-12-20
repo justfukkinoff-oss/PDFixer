@@ -3,6 +3,7 @@ package com.pdfixer.app.domain.model
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 /** A rectangle in page-normalized coordinates (0..1), measured from the top-left. */
 data class NormalizedBox(
@@ -109,7 +110,7 @@ data class SavedRule(
     val enabled: Boolean = true,
 )
 
-enum class PreviewKind { RULES, PAGE_CLEAN, DOCUMENT_CLEAN }
+enum class PreviewKind { RULES, PAGE_CLEAN, DOCUMENT_CLEAN, PHOTO_DESCRIPTIONS }
 
 data class PagePreview(
     val pageIndex: Int,
@@ -134,6 +135,7 @@ data class PendingPreview(
     val pageIndex: Int? = null,
     val saveCandidate: RuleRecipe? = null,
     val cleanedDocumentText: String = "",
+    val photoDescriptions: Map<Int, String> = emptyMap(),
 )
 
 enum class ExportFormat(val label: String, val mimeType: String, val extension: String) {
@@ -295,6 +297,39 @@ object CoordinateMapper {
         val scale = dpi.coerceIn(200, 300) / 72f
         return max(1, (pageWidthPt * scale).roundToInt()) to max(1, (pageHeightPt * scale).roundToInt())
     }
+
+    /**
+     * Bitmap size for OCR. Pages with tiny PDF dimensions can rasterize below
+     * ML Kit's 32 px minimum, so they are enlarged at the same aspect ratio.
+     * Normal pages keep the exact size for the chosen DPI.
+     */
+    fun bitmapSizeForOcr(pageWidthPt: Float, pageHeightPt: Float, dpi: Int): Pair<Int, Int> {
+        val (width, height) = bitmapSizeForDpi(pageWidthPt, pageHeightPt, dpi)
+        val longSide = max(width, height)
+        val shortSide = min(width, height)
+        var factor = 1.0
+        if (longSide < MIN_OCR_LONG_SIDE_PX) {
+            factor = max(factor, MIN_OCR_LONG_SIDE_PX.toDouble() / longSide)
+        }
+        if (shortSide < MIN_OCR_SHORT_SIDE_PX) {
+            factor = max(factor, MIN_OCR_SHORT_SIDE_PX.toDouble() / shortSide)
+        }
+        if (factor <= 1.0) return width to height
+
+        // Keep extreme page shapes from allocating an unusable bitmap.
+        val maxBySide = MAX_OCR_UPSCALE_SIDE_PX.toDouble() / longSide
+        val maxByArea = sqrt(MAX_OCR_UPSCALE_PIXELS / (width.toDouble() * height.toDouble()))
+        val capped = min(factor, min(maxBySide, maxByArea))
+        if (capped <= 1.0) return width to height
+        val scaledWidth = (width * capped).roundToInt().coerceAtLeast(1)
+        val scaledHeight = (height * capped).roundToInt().coerceAtLeast(1)
+        return scaledWidth to scaledHeight
+    }
+
+    private const val MIN_OCR_LONG_SIDE_PX = 1280
+    private const val MIN_OCR_SHORT_SIDE_PX = 64
+    private const val MAX_OCR_UPSCALE_SIDE_PX = 8192
+    private const val MAX_OCR_UPSCALE_PIXELS = 24_000_000.0
 }
 
 data class PdfRect(

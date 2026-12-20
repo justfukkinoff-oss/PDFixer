@@ -32,6 +32,7 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
    - A selection menu: select text in any line, then **Replace on page**, **Replace in document**, or **Save as personal fix rule**.
    - **Find & Replace** with Match case, Whole word, live match counts, and an optional collapsed regex switch.
    - **Plain-English rule box**: common phrases map offline to fixed, reviewed Kotlin regex recipes. Unknown phrases get examples instead of an invented rule. Optional BYOK AI can turn harder instructions into rules or clean a hard page.
+   - **Describe photo pages (optional AI)**: pick pages that are photos or diagrams, including pages with no OCR text. PDFixer sends the selected page images to a vision-capable provider, asks for a detailed description, and shows it in the Before/After preview. On apply, the description becomes editable text and exports as invisible searchable text over the unchanged page image. This helps text-only AI models and search tools understand mixed documents.
    - **Before/After preview**: every offline rule, saved rule, and AI suggestion opens a line-by-line diff. Nothing is applied until the user taps **Apply changes**. AI rules can also be saved to the personal library.
    - **Saved rules drawer**: toggle rules on/off, reorder them, preview one rule or all enabled rules, and import/export simple `s/find/replace/flags` rule-pack text files. Sed syntax stays in this advanced drawer; the main UI never asks for it.
 4. **Export** — Always a **new file** through SAF CreateDocument:
@@ -50,7 +51,7 @@ Flattening removes the old text layer and gives one predictable visual source of
 | 250 (default) | ~2125 × 2750 | Good balance for most documents, receipts, and letters. |
 | 300 | ~2550 × 3300 | Sharpest small text and best OCR; largest files and highest memory use. |
 
-Each page is rasterized, OCRed, and exported one at a time so every page bitmap is not held in memory at once. A very large page at high DPI can run out of memory; PDFixer reports this and asks for a lower DPI.
+Each page is rasterized, OCRed, and exported one at a time so every page bitmap is not held in memory at once. A very large page at high DPI can run out of memory; PDFixer reports this and asks for a lower DPI. Pages with tiny PDF dimensions are enlarged at the same aspect ratio to at least 1280 px on the long side and 64 px on the short side before OCR, so ML Kit's 32 px minimum does not reject compressed PDFs.
 
 The new PDF's text layer uses standard Helvetica with WinAnsi encoding, so Latin text, numbers, and common punctuation stay searchable. Characters outside that set cannot be represented by this lightweight built-in font and may not search correctly.
 
@@ -69,7 +70,7 @@ AI is optional and off by default. Offline phrases and one-tap fixes never send 
 - The API key is encrypted with AES-256-GCM using a key held in **Android Keystore**. Only the IV and ciphertext are stored in SharedPreferences. The key is never put in Compose UI state, drafts, logs, or rule packs. Encrypted key storage is excluded from Android backup.
 - The network client has no logging interceptor and errors never include the key.
 - Requests go directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for OpenAI and OpenRouter). PDFixer has no server.
-- For "AI clean this page", the text of that page and a downscaled JPEG of the page image are sent to that provider. For rule requests, a text sample of up to three pages is sent. Users should only use a provider they trust with that content.
+- For "AI clean this page" and "Describe photo pages", page text and a downscaled JPEG of the selected page image are sent to that provider. "Fix with AI" currently sends only the editable document text. For rule requests, a text sample of up to three pages is sent. Users should only use a provider they trust with that content.
 - AI output is untrusted: rule patterns are length-limited, compiled, and rejected if invalid. Every result needs the user's approval in the Before/After preview.
 
 ## Tests
@@ -84,6 +85,7 @@ The JVM tests cover:
 - **Natural language to rule mapping** — `NaturalLanguageRulesTest`: fixed recipes, polite phrasing, dynamic quoted replacements that keep case, no-match suggestions.
 - **Rule pack import/export** — `SedPackTest`: flags, escaping, alternate delimiters, backreferences, malformed lines, and round trips.
 - **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback layout.
+- **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and overlay fallback text.
 - Plus `SearchablePdfWriterTest` (PDF objects, xref offsets, invisible text, encodings, txt/md export, previews), `FindReplaceEngineTest`, `AiRuleParserTest`, and `TextDiffTest`.
 
 ## Project layout

@@ -30,6 +30,7 @@ import com.pdfixer.app.engine.DocumentTextCodec
 import com.pdfixer.app.engine.FindOptions
 import com.pdfixer.app.engine.FindReplaceEngine
 import com.pdfixer.app.engine.NaturalLanguageRuleMapper
+import com.pdfixer.app.engine.PhotoDescriptions
 import com.pdfixer.app.engine.PreviewBuilder
 import com.pdfixer.app.engine.RuleMapResult
 import com.pdfixer.app.engine.SedPack
@@ -160,6 +161,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 draftRecovered = false,
                 aiFixInstruction = "",
                 aiFixError = null,
+                photoDescribeError = null,
                 selection = null,
                 pendingPreview = null,
                 nlInstruction = "",
@@ -343,6 +345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 editorText = "",
                 aiFixInstruction = "",
                 aiFixError = null,
+                photoDescribeError = null,
                 aiTesting = false,
                 aiTestStatus = null,
                 aiBusyLabel = null,
@@ -817,6 +820,87 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         aiJob?.cancel()
     }
 
+    fun clearPhotoDescribeError() {
+        _uiState.update { it.copy(photoDescribeError = null) }
+    }
+
+    /**
+     * Sends selected page images to the user's provider and asks for a detailed
+     * description. The description is only a preview until the user applies it.
+     */
+    fun startPhotoDescribe(pageIndices: List<Int>, instruction: String) {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR || state.pages.isEmpty()) return
+        if (!state.aiSettings.hasKey) {
+            _uiState.update { it.copy(photoDescribeError = "Add an AI key in AI settings first.") }
+            return
+        }
+        if (state.aiBusyLabel != null) return
+        val pagesSnapshot = state.pages
+        val targets = pagesSnapshot.filter { it.index in pageIndices }
+        if (targets.isEmpty()) {
+            _uiState.update { it.copy(photoDescribeError = "Pick at least one page to describe.") }
+            return
+        }
+        val prompt = instruction.trim().ifEmpty { PhotoDescriptions.DEFAULT_PROMPT }
+        aiJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    aiBusyLabel = "Describing photo pages: 1 of ${targets.size}…",
+                    photoDescribeError = null,
+                    aiFixError = null,
+                    nlError = null,
+                )
+            }
+            try {
+                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
+                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val settings = _uiState.value.aiSettings
+                val descriptions = LinkedHashMap<Int, String>()
+                for ((position, page) in targets.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    _uiState.update {
+                        it.copy(aiBusyLabel = "Describing page ${page.index}: ${position + 1} of ${targets.size}…")
+                    }
+                    val image = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
+                        ?: throw AiException("Could not read the image for page ${page.index}.")
+                    descriptions[page.index] = aiService.describeImage(image, prompt, settings, key)
+                }
+                val latest = _uiState.value
+                if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
+                    throw AiException("The document changed while AI was working. Try again to describe the latest pages.")
+                }
+                val pageWord = if (descriptions.size == 1) "page" else "pages"
+                val preview = withContext(Dispatchers.Default) {
+                    PreviewBuilder.forPhotoDescriptions(
+                        pages = pagesSnapshot,
+                        descriptions = descriptions,
+                        title = "AI description for ${descriptions.size} $pageWord",
+                        explanation = "The description is added as invisible searchable text over the page image. The image itself does not change. Check the before/after preview, then tap Apply changes.",
+                        sourceLabel = "AI suggestion",
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        pendingPreview = preview,
+                        aiBusyLabel = null,
+                        photoDescribeError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiBusyLabel = null) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiBusyLabel = null,
+                        photoDescribeError = e.message?.takeIf { msg -> msg.isNotBlank() } ?: "The AI request failed. Try again.",
+                    )
+                }
+            }
+        }
+    }
+
     /** Fixes the whole document with AI using the user's own instruction. */
     fun startAiFix() {
         val state = _uiState.value
@@ -987,6 +1071,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 commitPages(
                     newPages = newPages,
                     message = "AI fix applied to the whole document.",
+                    clearSelection = true,
+                    immediateSave = true,
+                )
+            }
+            PreviewKind.PHOTO_DESCRIPTIONS -> {
+                val descriptions = preview.photoDescriptions
+                val newPages = state.pages.map { page ->
+                    descriptions[page.index]?.let { description -> PhotoDescriptions.apply(page, description) } ?: page
+                }
+                _uiState.update { it.copy(pendingPreview = null) }
+                if (newPages == state.pages) {
+                    postMessage("No changes to apply.")
+                    return
+                }
+                val changed = newPages.zip(state.pages).count { (newPage, oldPage) -> newPage != oldPage }
+                val pageWord = if (changed == 1) "page" else "pages"
+                commitPages(
+                    newPages = newPages,
+                    message = "AI description added as invisible text on $changed $pageWord.",
                     clearSelection = true,
                     immediateSave = true,
                 )

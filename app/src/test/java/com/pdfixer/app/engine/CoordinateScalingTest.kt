@@ -77,6 +77,34 @@ class CoordinateScalingTest {
     }
 
     @Test
+    fun ocrSizeLeavesNormalPagesAtTheRequestedDpi() {
+        for (dpi in listOf(200, 250, 300)) {
+            assertEquals(
+                CoordinateMapper.bitmapSizeForDpi(612f, 792f, dpi),
+                CoordinateMapper.bitmapSizeForOcr(612f, 792f, dpi),
+            )
+        }
+    }
+
+    @Test
+    fun ocrSizeEnlargesTinyCompressedPagesAndKeepsAspectRatio() {
+        val (width, height) = CoordinateMapper.bitmapSizeForOcr(20f, 30f, 250)
+
+        assertTrue("At least 1280 px on the long side", maxOf(width, height) >= 1280)
+        assertTrue("At least 64 px on the short side", minOf(width, height) >= 64)
+        assertEquals(20f / 30f, width.toFloat() / height.toFloat(), 0.01f)
+    }
+
+    @Test
+    fun ocrSizeEnlargesVeryTinyPagesToASafeSquare() {
+        val (width, height) = CoordinateMapper.bitmapSizeForOcr(1f, 1f, 200)
+
+        assertTrue(width >= 64)
+        assertTrue(height >= 64)
+        assertEquals(1280, maxOf(width, height))
+    }
+
+    @Test
     fun overlayUsesOriginalLineBoxesWhenLayoutIsReliable() {
         val page = PdfPage(
             index = 1,
