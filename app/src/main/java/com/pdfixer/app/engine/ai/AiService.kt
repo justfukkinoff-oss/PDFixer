@@ -68,6 +68,9 @@ interface AiService {
 
     /** Sends a tiny request to check the endpoint, model and key. */
     suspend fun testConnection(settings: AiSettings, apiKey: String): String
+
+    /** Fetches the model ids an OpenAI-compatible endpoint offers (GET /models). */
+    suspend fun listModels(settings: AiSettings, apiKey: String): List<String>
 }
 
 class OpenAiCompatibleAiService(
@@ -109,6 +112,7 @@ class OpenAiCompatibleAiService(
             systemPrompt = CLEAN_SYSTEM_PROMPT,
             userText = userText,
             imageJpeg = pageImageJpeg,
+            allowImageFallback = true,
         )
         return AiRuleParser.parseCleanedLines(reply)
     }
@@ -167,6 +171,26 @@ class OpenAiCompatibleAiService(
         return reply.trim().take(120).ifEmpty { "OK" }
     }
 
+    override suspend fun listModels(settings: AiSettings, apiKey: String): List<String> {
+        val key = apiKey.trim()
+        if (key.isEmpty()) throw AiException("No AI key is saved. Add one in AI settings first.")
+        val endpoint = settings.endpoint.trim()
+        val modelsUrl = modelsListUrl(endpoint).toHttpUrlOrNull()
+            ?: throw AiException("Could not build a model-list URL from this endpoint. Check AI settings.")
+        val request = Request.Builder()
+            .url(modelsUrl)
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json")
+            .header("User-Agent", "PDFixer/1.0 (Android)")
+            .get()
+            .build()
+        val reply = executeOnce(quickClient(client), request)
+        if (!reply.isSuccessful) {
+            throw AiException(httpErrorMessage(reply))
+        }
+        return parseModelIds(reply.body)
+    }
+
     private suspend fun chat(
         settings: AiSettings,
         apiKey: String,
@@ -174,6 +198,7 @@ class OpenAiCompatibleAiService(
         userText: String,
         imageJpeg: ByteArray?,
         quick: Boolean = false,
+        allowImageFallback: Boolean = false,
     ): String {
         val key = apiKey.trim()
         if (key.isEmpty()) throw AiException("No AI key is saved. Add one in AI settings first.")
@@ -186,9 +211,10 @@ class OpenAiCompatibleAiService(
         val model = settings.model.trim()
         if (model.isEmpty()) throw AiException("Enter a model name in AI settings.")
 
+        fun buildRequest(withImage: Boolean): Request {
         val userMessage = JsonObject().apply {
             addProperty("role", "user")
-            if (imageJpeg == null) {
+            if (!withImage) {
                 addProperty("content", userText)
             } else {
                 add(
@@ -234,7 +260,7 @@ class OpenAiCompatibleAiService(
             )
         }
         applyFastReasoning(payload, url.host, model)
-        val request = Request.Builder()
+        return Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $key")
             .header("Content-Type", "application/json")
@@ -242,8 +268,14 @@ class OpenAiCompatibleAiService(
             .header("User-Agent", "PDFixer/1.0 (Android)")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
+        }
 
-        val reply = executeWithRetry(request, quick)
+        var reply = executeWithRetry(buildRequest(imageJpeg != null), quick)
+        if (!reply.isSuccessful && reply.code == 400 && imageJpeg != null && allowImageFallback) {
+            // Text-only models reject image parts with HTTP 400. Retry once with
+            // the text alone so cleaning still works on non-vision models.
+            reply = executeWithRetry(buildRequest(false), quick)
+        }
         if (!reply.isSuccessful) {
             throw AiException(httpErrorMessage(reply))
         }
@@ -414,6 +446,46 @@ class OpenAiCompatibleAiService(
         .replace(Regex("\\s+"), " ")
         .trim()
         .take(160)
+
+    /** Derives the OpenAI-compatible /models URL from a chat-completions endpoint. */
+    private fun modelsListUrl(endpoint: String): String {
+        val withoutQuery = endpoint.substringBefore('?')
+        val base = if (withoutQuery.endsWith("/chat/completions", ignoreCase = true)) {
+            withoutQuery.removeSuffix("/chat/completions")
+        } else {
+            withoutQuery.trimEnd('/')
+        }
+        return "$base/models"
+    }
+
+    /** Reads model ids from an OpenAI-style {"data":[{"id":...}]} reply. */
+    private fun parseModelIds(body: String): List<String> {
+        val ids = runCatching {
+            val root = JsonParser.parseString(body)
+            val array = when {
+                root.isJsonObject && root.asJsonObject.has("data") && root.asJsonObject.get("data").isJsonArray ->
+                    root.asJsonObject.getAsJsonArray("data")
+                root.isJsonArray -> root.asJsonArray
+                else -> JsonArray()
+            }
+            array.mapNotNull { item ->
+                when {
+                    item.isJsonObject ->
+                        item.asJsonObject.get("id")?.takeIf { it.isJsonPrimitive }?.asString
+                            ?: item.asJsonObject.get("name")?.takeIf { it.isJsonPrimitive }?.asString
+                    item.isJsonPrimitive -> item.asString
+                    else -> null
+                }
+            }
+        }.getOrElse {
+            throw AiException("The AI service answered, but its model list could not be read. Type the model name instead.")
+        }
+        return ids
+            .map { it.trim().removePrefix("models/") }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+    }
 
     private fun unexpectedResponse(reply: HttpReply, lead: String): String {
         val meta = buildString {
