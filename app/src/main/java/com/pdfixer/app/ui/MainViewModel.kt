@@ -26,6 +26,7 @@ import com.pdfixer.app.domain.model.SavedRule
 import com.pdfixer.app.domain.model.SelectionInfo
 import com.pdfixer.app.engine.AiImageEncoder
 import com.pdfixer.app.engine.CleanupEngine
+import com.pdfixer.app.engine.DocumentTextCodec
 import com.pdfixer.app.engine.FindOptions
 import com.pdfixer.app.engine.FindReplaceEngine
 import com.pdfixer.app.engine.NaturalLanguageRuleMapper
@@ -115,6 +116,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         dpi = draft.dpi.coerceIn(200, 300),
                         documentName = draft.documentName.ifBlank { "Document" },
                         pages = draft.pages,
+                        editorText = DocumentTextCodec.encode(draft.pages),
                         currentPageIndex = draft.currentPageIndex.coerceIn(0, draft.pages.lastIndex),
                         draftRecovered = true,
                         message = "Draft restored. Your edits are safe.",
@@ -153,8 +155,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 screen = AppScreen.PROCESSING,
                 pages = emptyList(),
                 documentName = "",
+                editorText = "",
                 currentPageIndex = 0,
                 draftRecovered = false,
+                aiFixInstruction = "",
+                aiFixError = null,
                 selection = null,
                 pendingPreview = null,
                 nlInstruction = "",
@@ -264,6 +269,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         screen = AppScreen.EDITOR,
                         documentName = documentName,
                         pages = pages,
+                        editorText = DocumentTextCodec.encode(pages),
                         currentPageIndex = 0,
                         processing = null,
                         draftRecovered = false,
@@ -334,6 +340,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 nlInstruction = "",
                 nlError = null,
                 nlSuggestions = emptyList(),
+                editorText = "",
+                aiFixInstruction = "",
+                aiFixError = null,
+                aiTesting = false,
+                aiTestStatus = null,
                 aiBusyLabel = null,
                 canUndo = false,
                 canRedo = false,
@@ -381,6 +392,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         coalesceKey: String? = null,
         clearSelection: Boolean = true,
         immediateSave: Boolean = true,
+        fromEditorText: Boolean = false,
     ) {
         val current = _uiState.value
         if (newPages == current.pages) {
@@ -401,6 +413,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { state ->
             state.copy(
                 pages = newPages,
+                editorText = if (fromEditorText) state.editorText else DocumentTextCodec.encode(newPages),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = redoStack.isNotEmpty(),
                 selection = if (clearSelection) null else state.selection,
@@ -420,6 +433,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 pages = previous,
+                editorText = DocumentTextCodec.encode(previous),
                 currentPageIndex = it.currentPageIndex.coerceIn(0, max(0, previous.lastIndex)),
                 canUndo = undoStack.isNotEmpty(),
                 canRedo = true,
@@ -442,6 +456,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 pages = next,
+                editorText = DocumentTextCodec.encode(next),
                 currentPageIndex = it.currentPageIndex.coerceIn(0, max(0, next.lastIndex)),
                 canUndo = true,
                 canRedo = redoStack.isNotEmpty(),
@@ -487,6 +502,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             clearSelection = false,
             immediateSave = false,
         )
+    }
+
+    /** Edits the whole document from the single full-screen text box. */
+    fun onEditorTextChange(text: String) {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR) return
+        if (text == state.editorText) return
+        _uiState.update { it.copy(editorText = text) }
+        val updated = DocumentTextCodec.applyToPages(state.pages, text)
+        if (updated != state.pages) {
+            commitPages(
+                newPages = updated,
+                coalesceKey = "editor-text",
+                clearSelection = true,
+                immediateSave = false,
+                fromEditorText = true,
+            )
+        }
     }
 
     /** Adds an empty line to the current page; the page then uses automatic fallback layout. */
@@ -772,6 +805,93 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateAiFixInstruction(text: String) {
+        _uiState.update { it.copy(aiFixInstruction = text, aiFixError = null) }
+    }
+
+    fun clearAiFixError() {
+        _uiState.update { it.copy(aiFixError = null) }
+    }
+
+    fun cancelAiFix() {
+        aiJob?.cancel()
+    }
+
+    /** Fixes the whole document with AI using the user's own instruction. */
+    fun startAiFix() {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR || state.pages.isEmpty()) return
+        val instruction = state.aiFixInstruction.trim()
+        if (instruction.isEmpty()) {
+            _uiState.update { it.copy(aiFixError = "Type what the AI should fix first.") }
+            return
+        }
+        if (!state.aiSettings.hasKey) {
+            _uiState.update { it.copy(aiFixError = "Add an AI key in AI settings first.") }
+            return
+        }
+        if (state.aiBusyLabel != null) return
+        val pagesSnapshot = state.pages
+        val sourceText = state.editorText.ifEmpty { DocumentTextCodec.encode(pagesSnapshot) }.trim()
+        if (sourceText.isEmpty()) {
+            _uiState.update { it.copy(aiFixError = "There is no text to fix yet.") }
+            return
+        }
+        val chunks = DocumentTextCodec.splitIntoAiChunks(sourceText, AI_CHUNK_CHARS)
+        aiJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    aiBusyLabel = "Fixing text with AI: part 1 of ${chunks.size}…",
+                    aiFixError = null,
+                    nlError = null,
+                )
+            }
+            try {
+                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
+                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val settings = _uiState.value.aiSettings
+                val parts = ArrayList<String>(chunks.size)
+                for ((index, chunk) in chunks.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    _uiState.update {
+                        it.copy(aiBusyLabel = "Fixing text with AI: part ${index + 1} of ${chunks.size}…")
+                    }
+                    parts += aiService.fixText(chunk, instruction, settings, key)
+                }
+                val fixedText = parts.joinToString("\n").trim()
+                val latest = _uiState.value
+                if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
+                    throw AiException("The document changed while AI was working. Ask again to fix the latest text.")
+                }
+                if (fixedText == sourceText) {
+                    _uiState.update { it.copy(aiBusyLabel = null) }
+                    postMessage("AI found nothing to change.")
+                    return@launch
+                }
+                val preview = withContext(Dispatchers.Default) {
+                    PreviewBuilder.forDocumentClean(
+                        pages = pagesSnapshot,
+                        fixedText = fixedText,
+                        title = "AI fix: ${instruction.take(60)}",
+                        explanation = "Check the before/after changes across the whole document. If a page line count changed a lot, its exported PDF uses a clean single-column text layer while the page image stays the same.",
+                        sourceLabel = "AI suggestion",
+                    )
+                }
+                _uiState.update { it.copy(pendingPreview = preview, aiBusyLabel = null, aiFixError = null) }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiBusyLabel = null) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiBusyLabel = null,
+                        aiFixError = e.message?.takeIf { msg -> msg.isNotBlank() } ?: "The AI request failed. Try again.",
+                    )
+                }
+            }
+        }
+    }
+
     private fun previewRules(
         recipes: List<RuleRecipe>,
         targetIndices: Set<Int>?,
@@ -853,6 +973,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 commitPages(
                     newPages = newPages,
                     message = "AI cleanup applied to page $index.",
+                    clearSelection = true,
+                    immediateSave = true,
+                )
+            }
+            PreviewKind.DOCUMENT_CLEAN -> {
+                val newPages = DocumentTextCodec.applyToPages(state.pages, preview.cleanedDocumentText)
+                _uiState.update { it.copy(pendingPreview = null) }
+                if (newPages == state.pages) {
+                    postMessage("No changes to apply.")
+                    return
+                }
+                commitPages(
+                    newPages = newPages,
+                    message = "AI fix applied to the whole document.",
                     clearSelection = true,
                     immediateSave = true,
                 )
@@ -1050,7 +1184,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             result.onSuccess { settings ->
-                _uiState.update { it.copy(aiSettings = settings) }
+                _uiState.update { it.copy(aiSettings = settings, aiTestStatus = null, aiTesting = false, aiFixError = null) }
                 postMessage(
                     when {
                         removeKey -> "AI key removed from this device."
@@ -1064,6 +1198,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Tests the endpoint, model and key typed in AI settings. Nothing is saved. */
+    fun testAiConnection(endpointText: String, modelText: String, apiKey: String?) {
+        val endpoint = endpointText.trim()
+        val model = modelText.trim()
+        val url = runCatching { URL(endpoint) }.getOrNull()
+        if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+            _uiState.update { it.copy(aiTestStatus = "Enter a valid https:// endpoint URL first.") }
+            return
+        }
+        if (model.isEmpty()) {
+            _uiState.update { it.copy(aiTestStatus = "Enter a model name first.") }
+            return
+        }
+        if (_uiState.value.aiTesting) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(aiTesting = true, aiTestStatus = null) }
+            try {
+                val key = withContext(ioDispatcher) {
+                    apiKey?.trim()?.takeIf { it.isNotEmpty() } ?: secureKeyStore.loadApiKey()
+                } ?: throw AiException("Enter an API key first.")
+                val reply = aiService.testConnection(
+                    settings = AiSettings(endpoint = endpoint, model = model, hasKey = true),
+                    apiKey = key,
+                )
+                _uiState.update {
+                    it.copy(aiTesting = false, aiTestStatus = "Connection works. Model replied: ${reply.take(80)}")
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiTesting = false) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiTesting = false,
+                        aiTestStatus = "Connection failed: ${e.message?.takeIf { msg -> msg.isNotBlank() } ?: "unknown error"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAiTestStatus() {
+        _uiState.update { it.copy(aiTestStatus = null) }
+    }
+
     // ---------------------------------------------------------------------
     // Export (always a new file through SAF CreateDocument)
     // ---------------------------------------------------------------------
@@ -1072,7 +1251,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val base = _uiState.value.documentName
             .trim()
             .removeSuffix(".pdf")
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]"), "_")
             .trim()
             .trim('.')
             .ifEmpty { "document" }
@@ -1221,5 +1400,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_HISTORY = 30
         private const val TYPING_COALESCE_MS = 1500L
         private const val MAX_PACK_BYTES = 256 * 1024
+        private const val AI_CHUNK_CHARS = 5000
     }
 }
