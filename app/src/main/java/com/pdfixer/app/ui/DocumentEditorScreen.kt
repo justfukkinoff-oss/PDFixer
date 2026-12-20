@@ -359,6 +359,11 @@ fun DocumentEditorScreen(
             testStatus = state.aiTestStatus,
             onTest = viewModel::testAiConnection,
             onClearTest = viewModel::clearAiTestStatus,
+            models = state.aiModels,
+            fetchingModels = state.aiFetchingModels,
+            modelsStatus = state.aiModelsStatus,
+            onFetchModels = viewModel::fetchAiModels,
+            onClearModels = viewModel::clearAiModels,
         )
     }
 
@@ -442,13 +447,22 @@ private fun AiFixDialog(
     onOpenPhotoDescribe: () -> Unit,
 ) {
     val busy = state.aiBusyLabel != null
+    var armedPreset by remember { mutableStateOf<String?>(null) }
     val suggestions = listOf(
+        "Fix OCR spelling and reading mistakes, keeping the original wording",
         "Join line numbers with their text on one line",
-        "Fix OCR spelling and reading mistakes",
+        "Join words split across line breaks and remove stray hyphens",
+        "Restore paragraph breaks: one blank line between paragraphs, none inside a paragraph",
+        "Remove headers and footers that repeat on every page",
+        "Remove page numbers and lines like 'Page 3 of 12'",
         "Fix spacing, punctuation, and capitalization",
-        "Remove extra blank lines",
-        "Remove repeated headers and footers",
-        "Join words split across line breaks",
+        "Fix dates, times, and numbers that OCR read wrong",
+        "Fix ligatures and broken characters like \uFB01, \uFB02, and mojibake like \u00E2\u20AC\u2122",
+        "Remove watermark and stamp text such as DRAFT, COPY, or CONFIDENTIAL",
+        "Clean up table text: one line per row, cells separated by ' | '",
+        "Tidy bullet lists: one item per line, keep the item text",
+        "Collapse repeated blank lines and trim trailing spaces",
+        "Turn ALL-CAPS headings into sentence case",
     )
 
     AlertDialog(
@@ -477,7 +491,7 @@ private fun AiFixDialog(
                     placeholder = "Example: Join line numbers with their text. Fix OCR mistakes like CLEVElANdI222.",
                 )
                 Text(
-                    text = "Tap a suggestion to use it:",
+                    text = "Tap a preset once to fill the box, tap it again to run it:",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -487,7 +501,16 @@ private fun AiFixDialog(
                 ) {
                     for (suggestion in suggestions) {
                         SuggestionChip(
-                            onClick = { viewModel.updateAiFixInstruction(suggestion) },
+                            onClick = {
+                                if (busy) return@SuggestionChip
+                                if (armedPreset == suggestion && state.aiFixInstruction == suggestion) {
+                                    armedPreset = null
+                                    viewModel.startAiFix()
+                                } else {
+                                    armedPreset = suggestion
+                                    viewModel.updateAiFixInstruction(suggestion)
+                                }
+                            },
                             enabled = !busy,
                             label = { Text(suggestion) },
                         )
@@ -811,6 +834,7 @@ private fun PageImageDialog(pages: List<PdfPage>, startPage: PdfPage?, onDismiss
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
+                        .navigationBarsPadding()
                         .background(Color.Black.copy(alpha = 0.55f))
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
