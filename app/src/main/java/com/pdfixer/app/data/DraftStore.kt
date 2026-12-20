@@ -1,0 +1,96 @@
+package com.pdfixer.app.data
+
+import android.content.Context
+import android.util.Log
+import com.google.gson.Gson
+import com.pdfixer.app.domain.model.ProjectDraft
+import com.pdfixer.app.domain.model.RulesFile
+import com.pdfixer.app.domain.model.SavedRule
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+
+/**
+ * App-private storage for the working draft and the personal rule library.
+ * Nothing here writes to the user's original PDF.
+ */
+class DraftStore(context: Context) {
+    private val appContext = context.applicationContext
+    private val gson = Gson()
+    private val draftsRoot = File(appContext.filesDir, "drafts")
+    private val currentDir = File(draftsRoot, "current")
+    private val draftFile = File(currentDir, "draft.json")
+    private val rulesFile = File(appContext.filesDir, "rules.json")
+
+    val draftDirectory: File get() = currentDir
+    val sourcePdfFile: File get() = File(currentDir, "source.pdf")
+
+    /** Removes old working files and creates a fresh folder for a new PDF. */
+    @Synchronized
+    fun resetWorkspace() {
+        currentDir.deleteRecursively()
+        currentDir.mkdirs()
+    }
+
+    @Synchronized
+    fun saveDraft(draft: ProjectDraft) {
+        currentDir.mkdirs()
+        val temp = File(currentDir, "draft.json.tmp")
+        temp.writeText(gson.toJson(draft), Charsets.UTF_8)
+        try {
+            Files.move(
+                temp.toPath(),
+                draftFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (e: Exception) {
+            Files.move(temp.toPath(), draftFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    @Synchronized
+    fun loadDraft(): ProjectDraft? {
+        if (!draftFile.exists()) return null
+        val draft = runCatching { gson.fromJson(draftFile.readText(Charsets.UTF_8), ProjectDraft::class.java) }
+            .onFailure { Log.w(TAG, "Could not read draft", it) }
+            .getOrNull() ?: return null
+        if (draft.version != ProjectDraft.DRAFT_VERSION) return null
+        if (draft.pages.isEmpty()) return null
+        if (draft.pages.any { !File(it.imagePath).exists() }) return null
+        return draft
+    }
+
+    @Synchronized
+    fun deleteDraft() {
+        currentDir.deleteRecursively()
+    }
+
+    @Synchronized
+    fun loadRules(): List<SavedRule> {
+        if (!rulesFile.exists()) return emptyList()
+        return runCatching {
+            gson.fromJson(rulesFile.readText(Charsets.UTF_8), RulesFile::class.java)?.rules ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    @Synchronized
+    fun saveRules(rules: List<SavedRule>) {
+        val temp = File(appContext.filesDir, "rules.json.tmp")
+        temp.writeText(gson.toJson(RulesFile(rules = rules)), Charsets.UTF_8)
+        try {
+            Files.move(
+                temp.toPath(),
+                rulesFile.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (e: Exception) {
+            Files.move(temp.toPath(), rulesFile.toPath(), StandardCopyOption.REPLACE_EXISTING)
+        }
+    }
+
+    companion object {
+        private const val TAG = "PDFixerDraft"
+    }
+}

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <!-- The Keystore key never leaves the device, so do not back up the encrypted blob. -->
+    <exclude domain="sharedpref" path="pdfixer_secure_keys.xml" />
+</full-backup-content>

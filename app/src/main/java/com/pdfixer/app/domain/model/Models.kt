@@ -1,0 +1,283 @@
+package com.pdfixer.app.domain.model
+
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** A rectangle in page-normalized coordinates (0..1), measured from the top-left. */
+data class NormalizedBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = bottom - top
+
+    fun isUsable(): Boolean {
+        if (!left.isFinite() || !top.isFinite() || !right.isFinite() || !bottom.isFinite()) return false
+        return right > left + 0.001f &&
+            bottom > top + 0.001f &&
+            left >= -0.02f &&
+            top >= -0.02f &&
+            right <= 1.02f &&
+            bottom <= 1.02f
+    }
+
+    fun clamped(): NormalizedBox = NormalizedBox(
+        left = left.coerceIn(0f, 1f),
+        top = top.coerceIn(0f, 1f),
+        right = right.coerceIn(0f, 1f),
+        bottom = bottom.coerceIn(0f, 1f),
+    )
+
+    fun union(other: NormalizedBox): NormalizedBox = NormalizedBox(
+        left = min(left, other.left),
+        top = min(top, other.top),
+        right = max(right, other.right),
+        bottom = max(bottom, other.bottom),
+    )
+}
+
+/** One OCR text line. [box] maps the line back to the page image. */
+data class OcrLine(
+    val id: String,
+    val text: String,
+    val box: NormalizedBox,
+)
+
+/**
+ * One page of the working document.
+ *
+ * [imagePath] points to the flattened page image in app-private storage.
+ * [widthPt] and [heightPt] are the PDF page dimensions in points.
+ * [layoutFallback] means line positions are no longer reliable (lines were merged
+ * or split heavily). The exporter then lays the text in a clean single column.
+ */
+data class PdfPage(
+    val index: Int,
+    val imagePath: String,
+    val widthPx: Int,
+    val heightPx: Int,
+    val widthPt: Float,
+    val heightPt: Float,
+    val lines: List<OcrLine>,
+    val layoutFallback: Boolean = false,
+) {
+    fun text(): String = lines.joinToString("\n") { it.text }
+}
+
+enum class CleanupAction(val title: String, val description: String) {
+    FIX_EXTRA_SPACES(
+        title = "Fix Extra Spaces",
+        description = "Collapse repeated spaces and tidy blank lines.",
+    ),
+    FIX_LINE_BREAK_HYPHENS(
+        title = "Fix Line-Break Hyphens",
+        description = "Join words that were split at the end of a line.",
+    ),
+    FIX_ENCODING_LIGATURES(
+        title = "Fix Encoding/Ligatures",
+        description = "Repair ligatures, broken accents, and odd spacing characters.",
+    ),
+}
+
+enum class RuleSource { OFFLINE, AI, PERSONAL, PACK }
+
+/**
+ * A deterministic text recipe. The same recipe can come from the offline phrase
+ * mapper, a saved personal fix, a rule pack, or the optional AI helper.
+ *
+ * When [crossLine] is false, the pattern runs on each line. When it is true, the
+ * pattern runs on the whole page text with line anchors and dot-all enabled.
+ */
+data class RuleRecipe(
+    val title: String,
+    val find: String,
+    val replacement: String = "",
+    val ignoreCase: Boolean = false,
+    val crossLine: Boolean = false,
+    val global: Boolean = true,
+    val explanation: String = "",
+    val source: RuleSource = RuleSource.OFFLINE,
+)
+
+/** A rule in the user's personal library. Toggling [enabled] includes it in "Apply enabled". */
+data class SavedRule(
+    val id: String,
+    val recipe: RuleRecipe,
+    val enabled: Boolean = true,
+)
+
+enum class PreviewKind { RULES, PAGE_CLEAN }
+
+data class PagePreview(
+    val pageIndex: Int,
+    val before: String,
+    val after: String,
+)
+
+/**
+ * A before/after preview that the user must confirm. Nothing is applied until
+ * the user taps "Apply changes".
+ */
+data class PendingPreview(
+    val title: String,
+    val explanation: String,
+    val kind: PreviewKind,
+    val sourceLabel: String,
+    val pageChanges: List<PagePreview>,
+    val totalReplacements: Int,
+    val recipes: List<RuleRecipe> = emptyList(),
+    val targetPageIndices: List<Int> = emptyList(),
+    val cleanedLines: List<String> = emptyList(),
+    val pageIndex: Int? = null,
+    val saveCandidate: RuleRecipe? = null,
+)
+
+enum class ExportFormat(val label: String, val mimeType: String, val extension: String) {
+    PDF("Searchable PDF", "application/pdf", "pdf"),
+    TXT("Plain text", "text/plain", "txt"),
+    MD("Markdown", "text/markdown", "md"),
+}
+
+enum class PipelineStage(val step: Int, val title: String) {
+    FLATTEN(1, "Flatten"),
+    OCR(2, "Read text"),
+    CLEAN(3, "Clean"),
+    EXPORT(4, "Export"),
+}
+
+data class ProgressInfo(
+    val stage: PipelineStage,
+    val title: String,
+    val detail: String,
+    val current: Int = 0,
+    val total: Int = 0,
+) {
+    val fraction: Float?
+        get() = if (total > 0) (current.toFloat() / total.toFloat()).coerceIn(0f, 1f) else null
+}
+
+data class SelectionInfo(
+    val pageIndex: Int,
+    val lineId: String,
+    val start: Int,
+    val end: Int,
+    val text: String,
+)
+
+data class AiSettings(
+    val endpoint: String = DEFAULT_ENDPOINT,
+    val model: String = DEFAULT_MODEL,
+    val hasKey: Boolean = false,
+) {
+    companion object {
+        const val DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+        const val DEFAULT_MODEL = "gpt-4o-mini"
+        const val OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
+        const val OPENROUTER_MODEL = "openai/gpt-4o-mini"
+    }
+}
+
+/** Saved to disk for draft recovery. */
+data class ProjectDraft(
+    val version: Int = DRAFT_VERSION,
+    val documentName: String,
+    val dpi: Int,
+    val pages: List<PdfPage>,
+    val currentPageIndex: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis(),
+) {
+    companion object {
+        const val DRAFT_VERSION = 1
+    }
+}
+
+data class RulesFile(
+    val version: Int = 1,
+    val rules: List<SavedRule> = emptyList(),
+)
+
+data class ExportOptions(
+    val format: ExportFormat,
+    val suggestedName: String,
+    val pageCount: Int,
+    val dpi: Int,
+)
+
+/** Maps OCR pixel boxes to PDF points and back. Pure math, safe to unit test. */
+object CoordinateMapper {
+    fun pixelBoxToNormalized(
+        leftPx: Int,
+        topPx: Int,
+        rightPx: Int,
+        bottomPx: Int,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+    ): NormalizedBox {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0) {
+            return NormalizedBox(0f, 0f, 1f, 1f)
+        }
+        return NormalizedBox(
+            left = leftPx.toFloat() / bitmapWidth,
+            top = topPx.toFloat() / bitmapHeight,
+            right = rightPx.toFloat() / bitmapWidth,
+            bottom = bottomPx.toFloat() / bitmapHeight,
+        ).clamped()
+    }
+
+    /** Converts a normalized box to a PDF rectangle with a bottom-left origin. */
+    fun normalizedBoxToPdfRect(
+        box: NormalizedBox,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+    ): PdfRect = PdfRect(
+        left = box.left * pageWidthPt,
+        bottom = (1f - box.bottom) * pageHeightPt,
+        right = box.right * pageWidthPt,
+        top = (1f - box.top) * pageHeightPt,
+    )
+
+    /** Scale factor from bitmap pixels to PDF points, per axis. */
+    fun bitmapToPdfScale(
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+    ): Pair<Float, Float> {
+        val sx = if (bitmapWidth > 0) pageWidthPt / bitmapWidth.toFloat() else 1f
+        val sy = if (bitmapHeight > 0) pageHeightPt / bitmapHeight.toFloat() else 1f
+        return sx to sy
+    }
+
+    fun pdfRectToNormalized(
+        rect: PdfRect,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+    ): NormalizedBox {
+        if (pageWidthPt <= 0f || pageHeightPt <= 0f) return NormalizedBox(0f, 0f, 1f, 1f)
+        return NormalizedBox(
+            left = rect.left / pageWidthPt,
+            top = (pageHeightPt - rect.top) / pageHeightPt,
+            right = rect.right / pageWidthPt,
+            bottom = (pageHeightPt - rect.bottom) / pageHeightPt,
+        ).clamped()
+    }
+
+    /** Bitmap size for a PDF page at a given DPI, rounded to whole pixels. */
+    fun bitmapSizeForDpi(pageWidthPt: Float, pageHeightPt: Float, dpi: Int): Pair<Int, Int> {
+        val scale = dpi.coerceIn(200, 300) / 72f
+        return max(1, (pageWidthPt * scale).roundToInt()) to max(1, (pageHeightPt * scale).roundToInt())
+    }
+}
+
+data class PdfRect(
+    val left: Float,
+    val bottom: Float,
+    val right: Float,
+    val top: Float,
+) {
+    val width: Float get() = right - left
+    val height: Float get() = top - bottom
+}
