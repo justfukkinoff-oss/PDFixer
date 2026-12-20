@@ -162,6 +162,7 @@ class OpenAiCompatibleAiService(
             systemPrompt = "You are a connection test. Reply with the single word OK.",
             userText = "Reply OK.",
             imageJpeg = null,
+            quick = true,
         )
         return reply.trim().take(120).ifEmpty { "OK" }
     }
@@ -172,6 +173,7 @@ class OpenAiCompatibleAiService(
         systemPrompt: String,
         userText: String,
         imageJpeg: ByteArray?,
+        quick: Boolean = false,
     ): String {
         val key = apiKey.trim()
         if (key.isEmpty()) throw AiException("No AI key is saved. Add one in AI settings first.")
@@ -231,6 +233,7 @@ class OpenAiCompatibleAiService(
                 },
             )
         }
+        applyFastReasoning(payload, url.host, model)
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $key")
@@ -240,7 +243,7 @@ class OpenAiCompatibleAiService(
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val reply = executeWithRetry(request)
+        val reply = executeWithRetry(request, quick)
         if (!reply.isSuccessful) {
             throw AiException(httpErrorMessage(reply))
         }
@@ -248,23 +251,51 @@ class OpenAiCompatibleAiService(
     }
 
     /**
-     * Sends the request once with the default client. On a transport failure, it
-     * retries once with a fresh HTTP/1.1 + TLS 1.2 connection. This works around
-     * Android 16 devices where the default connection path times out or drops
-     * replies. HTTP errors (like 401 or 429) are never retried.
+     * Sends the request once with the default client. On a fast transport
+     * failure, it retries once with a fresh HTTP/1.1 + TLS 1.2 connection.
+     * Timeouts and HTTP errors (like 401 or 429) are never retried: a long
+     * wait is usually a slow model, and a second copy only waits longer and
+     * may bill twice.
      */
-    private suspend fun executeWithRetry(request: Request): HttpReply {
+    private suspend fun executeWithRetry(request: Request, quick: Boolean = false): HttpReply {
+        val primary = if (quick) quickClient(client) else client
+        val fallback = if (quick) quickClient(fallbackClient) else fallbackClient
         return try {
-            executeOnce(client, request)
+            executeOnce(primary, request)
         } catch (first: NetworkFailure) {
             if (!first.retryable) throw AiException(first.userMessage)
             try {
-                executeOnce(fallbackClient, request)
+                executeOnce(fallback, request)
             } catch (second: NetworkFailure) {
                 throw AiException(
                     "${first.userMessage} Basic retry also failed: ${second.userMessage}",
                 )
             }
+        }
+    }
+
+    /** Keeps the short connection check fast when the endpoint cannot answer. */
+    private fun quickClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
+        .readTimeout(QUICK_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .writeTimeout(QUICK_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .callTimeout(QUICK_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Turns off or lowers "thinking" for Google Gemini models that spend a long
+     * time reasoning by default. Other endpoints get the request unchanged,
+     * because an unknown field can be rejected with HTTP 400.
+     */
+    private fun applyFastReasoning(payload: JsonObject, host: String, model: String) {
+        if (!host.equals("generativelanguage.googleapis.com", ignoreCase = true)) return
+        val name = model.lowercase().removePrefix("models/")
+        when {
+            name.startsWith("gemini-2.5-flash") ->
+                payload.addProperty("reasoning_effort", "none")
+            name.startsWith("gemini-2.5-pro") ||
+                name.startsWith("gemini-3") ||
+                name.startsWith("gemini-4") ->
+                payload.addProperty("reasoning_effort", "low")
         }
     }
 
@@ -280,7 +311,9 @@ class OpenAiCompatibleAiService(
                             NetworkFailure("The AI request was cancelled.", retryable = false),
                         )
                     } else {
-                        continuation.resumeWithException(NetworkFailure(networkErrorMessage(e)))
+                        continuation.resumeWithException(
+                            NetworkFailure(networkErrorMessage(e), retryable = shouldRetry(e)),
+                        )
                     }
                 }
 
@@ -311,10 +344,14 @@ class OpenAiCompatibleAiService(
             })
         }
 
+    /** A timeout or a bad host name will not fix itself on an immediate retry. */
+    private fun shouldRetry(e: IOException): Boolean =
+        e !is SocketTimeoutException && e !is UnknownHostException
+
     private fun networkErrorMessage(e: IOException): String {
         val base = when (e) {
             is SocketTimeoutException ->
-                "The AI service did not answer in time. Check your connection, VPN, or try again."
+                "The AI model did not answer in time. A slow thinking model, a big page, or a weak connection can cause this. Try again, pick fewer pages, or use a faster model."
             is UnknownHostException ->
                 "Could not find the AI server. Check your internet connection and DNS or VPN settings."
             is SSLException ->
@@ -466,11 +503,18 @@ class OpenAiCompatibleAiService(
             .tlsVersions(TlsVersion.TLS_1_2)
             .build()
 
+        private const val REQUEST_READ_TIMEOUT_SECONDS = 300L
+        private const val REQUEST_WRITE_TIMEOUT_SECONDS = 120L
+        private const val QUICK_READ_TIMEOUT_SECONDS = 45L
+        private const val QUICK_WRITE_TIMEOUT_SECONDS = 45L
+        private const val QUICK_CALL_TIMEOUT_SECONDS = 60L
+
+        // No overall call timeout: a reasoning model can take minutes before it
+        // sends the first byte. The read timeout still stops a dead connection.
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .callTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(REQUEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(REQUEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             // Do not forward the Authorization header through redirects.
             .followRedirects(false)
@@ -479,9 +523,8 @@ class OpenAiCompatibleAiService(
 
         fun retryClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(45, TimeUnit.SECONDS)
-            .readTimeout(90, TimeUnit.SECONDS)
-            .writeTimeout(90, TimeUnit.SECONDS)
-            .callTimeout(180, TimeUnit.SECONDS)
+            .readTimeout(REQUEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(REQUEST_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             // Do not forward the Authorization header through redirects.
             .followRedirects(false)
