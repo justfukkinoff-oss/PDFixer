@@ -58,7 +58,7 @@ class MlKitOcrEngine : OcrEngine {
         }
 
     private fun extractLines(blocks: List<com.google.mlkit.vision.text.Text.TextBlock>, bitmap: Bitmap, pageIndex: Int): List<OcrLine> {
-        val lines = ArrayList<OcrLine>()
+        val raw = ArrayList<OcrLine>()
         var lineNumber = 0
         for (block in blocks) {
             for (line in block.lines) {
@@ -73,14 +73,16 @@ class MlKitOcrEngine : OcrEngine {
                     bitmapWidth = bitmap.width,
                     bitmapHeight = bitmap.height,
                 )
-                lines += OcrLine(
+                raw += OcrLine(
                     id = "p$pageIndex-l${lineNumber++}",
                     text = text,
                     box = box,
                 )
             }
         }
-        return lines
+        // ML Kit often returns a left column of line numbers as its own block.
+        // Merge fragments on the same visual row so numbers stay with their text.
+        return OcrLineMerger.merge(raw, pageIndex)
     }
 
     override fun close() {

@@ -36,7 +36,7 @@ object AiRuleParser {
         if (array.size() > MAX_RULES) {
             throw AiException("The AI returned too many rules at once. Try a smaller instruction.")
         }
-        val recipes = ArrayList<RuleRecipe>(array.size())
+        val recipes = ArrayList<RuleRecipe>(array.size)
         for ((position, element) in array.withIndex()) {
             if (!element.isJsonObject) {
                 throw AiException("The AI reply had an unexpected rule format. Try again.")
@@ -75,6 +75,12 @@ object AiRuleParser {
 
     /** Extracts and tidies cleaned page text from a plain-text AI reply. */
     fun parseCleanedLines(content: String): List<String> {
+        val text = parseCleanedText(content)
+        return text.split("\n")
+    }
+
+    /** Extracts and tidies a cleaned text block from a plain-text AI reply. */
+    fun parseCleanedText(content: String): String {
         var text = content.trim()
         if (text.startsWith("```")) {
             text = text.substringAfter('\n', "").trimEnd()
@@ -92,7 +98,7 @@ object AiRuleParser {
         if (lines.isEmpty() || lines.all { it.isBlank() }) {
             throw AiException("The AI returned an empty page. Nothing was changed.")
         }
-        return lines
+        return lines.joinToString("\n")
     }
 
     /** Finds the first JSON array in a reply, ignoring code fences and extra prose. */

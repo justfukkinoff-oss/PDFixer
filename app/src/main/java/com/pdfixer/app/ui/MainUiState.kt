@@ -34,6 +34,11 @@ data class UiState(
     val nlInstruction: String = "",
     val nlError: String? = null,
     val nlSuggestions: List<String> = emptyList(),
+    val editorText: String = "",
+    val aiFixInstruction: String = "",
+    val aiFixError: String? = null,
+    val aiTesting: Boolean = false,
+    val aiTestStatus: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
 ) {

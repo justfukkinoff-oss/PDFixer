@@ -47,7 +47,7 @@ fun PDFixerApp(viewModel: MainViewModel = viewModel()) {
             state.initializing -> StartupScreen()
             state.screen == AppScreen.HOME -> HomeScreen(state, viewModel, snackbarHostState)
             state.screen == AppScreen.PROCESSING -> ProcessingScreen(state, viewModel, snackbarHostState)
-            else -> EditorScreen(state, viewModel, snackbarHostState)
+            else -> DocumentEditorScreen(state, viewModel, snackbarHostState)
         }
     }
 }
