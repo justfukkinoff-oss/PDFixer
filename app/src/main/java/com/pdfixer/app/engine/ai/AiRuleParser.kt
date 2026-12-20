@@ -36,7 +36,7 @@ object AiRuleParser {
         if (array.size() > MAX_RULES) {
             throw AiException("The AI returned too many rules at once. Try a smaller instruction.")
         }
-        val recipes = ArrayList<RuleRecipe>(array.size)
+        val recipes = ArrayList<RuleRecipe>(array.size())
         for ((position, element) in array.withIndex()) {
             if (!element.isJsonObject) {
                 throw AiException("The AI reply had an unexpected rule format. Try again.")
