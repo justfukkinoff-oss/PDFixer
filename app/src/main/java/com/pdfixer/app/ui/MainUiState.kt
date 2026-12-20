@@ -40,6 +40,9 @@ data class UiState(
     val photoDescribeError: String? = null,
     val aiTesting: Boolean = false,
     val aiTestStatus: String? = null,
+    val aiModels: List<String> = emptyList(),
+    val aiFetchingModels: Boolean = false,
+    val aiModelsStatus: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
 ) {

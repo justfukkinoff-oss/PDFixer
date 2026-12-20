@@ -47,17 +47,22 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.UUID
 import kotlin.math.max
 
@@ -742,6 +747,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     .joinToString("\n\n") { it.text().take(2000) }
                     .take(6000)
                 val recipes = aiService.interpretRule(instruction, sample, settings, key)
+                if (recipes.isEmpty()) {
+                    _uiState.update { it.copy(aiBusyLabel = null) }
+                    postMessage("The AI could not turn that into a text rule. Try the Fix with AI button instead.")
+                    return@launch
+                }
                 val pages = _uiState.value.pages
                 val preview = withContext(Dispatchers.Default) {
                     PreviewBuilder.forRules(
@@ -856,15 +866,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
                     ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
                 val settings = _uiState.value.aiSettings
-                val descriptions = LinkedHashMap<Int, String>()
-                for ((position, page) in targets.withIndex()) {
-                    currentCoroutineContext().ensureActive()
-                    _uiState.update {
-                        it.copy(aiBusyLabel = "Describing page ${page.index}: ${position + 1} of ${targets.size}…")
-                    }
-                    val image = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
-                        ?: throw AiException("Could not read the image for page ${page.index}.")
-                    descriptions[page.index] = aiService.describeImage(image, prompt, settings, key)
+                val descriptions = java.util.Collections.synchronizedMap(LinkedHashMap<Int, String>())
+                val describedCount = AtomicInteger(0)
+                val describeGate = Semaphore(AI_PARALLEL_REQUESTS)
+                coroutineScope {
+                    targets.map { page ->
+                        launch {
+                            describeGate.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val image = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
+                                    ?: throw AiException("Could not read the image for page ${page.index}.")
+                                descriptions[page.index] = aiService.describeImage(image, prompt, settings, key)
+                                val finished = describedCount.incrementAndGet()
+                                _uiState.update {
+                                    it.copy(aiBusyLabel = "Describing pages: $finished of ${targets.size} done…")
+                                }
+                            }
+                        }
+                    }.joinAll()
                 }
                 val latest = _uiState.value
                 if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
@@ -934,15 +953,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
                     ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
                 val settings = _uiState.value.aiSettings
-                val parts = ArrayList<String>(chunks.size)
-                for ((index, chunk) in chunks.withIndex()) {
-                    currentCoroutineContext().ensureActive()
-                    _uiState.update {
-                        it.copy(aiBusyLabel = "Fixing text with AI: part ${index + 1} of ${chunks.size}…")
-                    }
-                    parts += aiService.fixText(chunk, instruction, settings, key)
+                val parts = arrayOfNulls<String>(chunks.size)
+                val doneCount = AtomicInteger(0)
+                val gate = Semaphore(AI_PARALLEL_REQUESTS)
+                coroutineScope {
+                    chunks.mapIndexed { index, chunk ->
+                        launch {
+                            gate.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                parts[index] = aiService.fixText(chunk, instruction, settings, key)
+                                val finished = doneCount.incrementAndGet()
+                                _uiState.update {
+                                    it.copy(aiBusyLabel = "Fixing text with AI: $finished of ${chunks.size} parts done…")
+                                }
+                            }
+                        }
+                    }.joinAll()
                 }
-                val fixedText = parts.joinToString("\n").trim()
+                if (parts.any { it == null }) {
+                    throw AiException("Some parts did not come back from the AI. Try again.")
+                }
+                val fixedText = parts.mapNotNull { it }.joinToString("\n").trim()
                 val latest = _uiState.value
                 if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
                     throw AiException("The document changed while AI was working. Ask again to fix the latest text.")
@@ -1346,6 +1377,56 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(aiTestStatus = null) }
     }
 
+    /** Fetches the model list for the typed endpoint so users can pick instead of typing blind. */
+    fun fetchAiModels(endpointText: String, apiKey: String?) {
+        val endpoint = endpointText.trim()
+        val url = runCatching { URL(endpoint) }.getOrNull()
+        if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+            _uiState.update { it.copy(aiModelsStatus = "Enter a valid https:// endpoint URL first.") }
+            return
+        }
+        if (_uiState.value.aiFetchingModels) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(aiFetchingModels = true, aiModelsStatus = null, aiModels = emptyList()) }
+            try {
+                val key = withContext(ioDispatcher) {
+                    apiKey?.trim()?.takeIf { it.isNotEmpty() } ?: secureKeyStore.loadApiKey()
+                } ?: throw AiException("Paste your API key first (or save one) to fetch models.")
+                val models = aiService.listModels(
+                    settings = AiSettings(endpoint = endpoint, model = "", hasKey = true),
+                    apiKey = key,
+                )
+                _uiState.update {
+                    it.copy(
+                        aiFetchingModels = false,
+                        aiModels = models,
+                        aiModelsStatus = if (models.isEmpty()) {
+                            "The endpoint answered but offered no models. Type the model name instead."
+                        } else {
+                            "Found ${models.size} models. Search below and tap one to use it."
+                        },
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiFetchingModels = false) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiFetchingModels = false,
+                        aiModelsStatus = "Could not list models: ${e.message?.takeIf { msg -> msg.isNotBlank() } ?: "unknown error"}",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAiModels() {
+        if (_uiState.value.aiModels.isNotEmpty() || _uiState.value.aiModelsStatus != null) {
+            _uiState.update { it.copy(aiModels = emptyList(), aiModelsStatus = null) }
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Export (always a new file through SAF CreateDocument)
     // ---------------------------------------------------------------------
@@ -1504,5 +1585,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val TYPING_COALESCE_MS = 1500L
         private const val MAX_PACK_BYTES = 256 * 1024
         private const val AI_CHUNK_CHARS = 5000
+        private const val AI_PARALLEL_REQUESTS = 3
     }
 }
