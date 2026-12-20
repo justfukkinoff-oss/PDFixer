@@ -9,14 +9,22 @@ import com.pdfixer.app.domain.model.RuleRecipe
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okhttp3.TlsVersion
 import java.io.IOException
+import java.net.ConnectException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -64,6 +72,7 @@ interface AiService {
 
 class OpenAiCompatibleAiService(
     private val client: OkHttpClient = defaultClient(),
+    private val fallbackClient: OkHttpClient = retryClient(),
 ) : AiService {
 
     override suspend fun interpretRule(
@@ -226,50 +235,116 @@ class OpenAiCompatibleAiService(
             .url(url)
             .header("Authorization", "Bearer $key")
             .header("Content-Type", "application/json")
+            .header("Accept", "application/json")
+            .header("User-Agent", "PDFixer/1.0 (Android)")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val responseBody = execute(request)
-        return extractContent(responseBody)
+        val reply = executeWithRetry(request)
+        if (!reply.isSuccessful) {
+            throw AiException(httpErrorMessage(reply))
+        }
+        return extractContent(reply)
     }
 
-    private suspend fun execute(request: Request): String = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(request)
-        continuation.invokeOnCancellation { call.cancel() }
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (continuation.isActive) {
-                    val message = if (call.isCanceled()) {
-                        "The AI request was cancelled."
-                    } else {
-                        "Could not reach the AI service. Check your connection and endpoint."
-                    }
-                    continuation.resumeWithException(AiException(message))
-                }
+    /**
+     * Sends the request once with the default client. On a transport failure, it
+     * retries once with a fresh HTTP/1.1 + TLS 1.2 connection. This works around
+     * Android 16 devices where the default connection path times out or drops
+     * replies. HTTP errors (like 401 or 429) are never retried.
+     */
+    private suspend fun executeWithRetry(request: Request): HttpReply {
+        return try {
+            executeOnce(client, request)
+        } catch (first: NetworkFailure) {
+            if (!first.retryable) throw AiException(first.userMessage)
+            try {
+                executeOnce(fallbackClient, request)
+            } catch (second: NetworkFailure) {
+                throw AiException(
+                    "${first.userMessage} Basic retry also failed: ${second.userMessage}",
+                )
             }
+        }
+    }
 
-            override fun onResponse(call: Call, response: Response) {
-                response.use { result ->
-                    val body = try {
-                        result.body?.string().orEmpty()
-                    } catch (e: IOException) {
-                        if (continuation.isActive) {
-                            continuation.resumeWithException(AiException("The AI reply was interrupted. Try again."))
-                        }
-                        return
-                    }
+    private suspend fun executeOnce(httpClient: OkHttpClient, request: Request): HttpReply =
+        suspendCancellableCoroutine { continuation ->
+            val call = httpClient.newCall(request)
+            continuation.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
-                    if (result.isSuccessful) {
-                        continuation.resume(body)
+                    if (call.isCanceled()) {
+                        continuation.resumeWithException(
+                            NetworkFailure("The AI request was cancelled.", retryable = false),
+                        )
                     } else {
-                        continuation.resumeWithException(AiException(httpErrorMessage(result.code, body)))
+                        continuation.resumeWithException(NetworkFailure(networkErrorMessage(e)))
                     }
                 }
-            }
-        })
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { result ->
+                        val body = try {
+                            result.body?.string().orEmpty()
+                        } catch (e: IOException) {
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(
+                                    NetworkFailure(
+                                        "The AI reply was interrupted before it finished. Details: ${ioDetail(e)}",
+                                    ),
+                                )
+                            }
+                            return
+                        }
+                        if (!continuation.isActive) return
+                        continuation.resume(
+                            HttpReply(
+                                code = result.code,
+                                body = body,
+                                contentType = result.header("Content-Type"),
+                            ),
+                        )
+                    }
+                }
+            })
+        }
+
+    private fun networkErrorMessage(e: IOException): String {
+        val base = when (e) {
+            is SocketTimeoutException ->
+                "The AI service did not answer in time. Check your connection, VPN, or try again."
+            is UnknownHostException ->
+                "Could not find the AI server. Check your internet connection and DNS or VPN settings."
+            is SSLException ->
+                "Could not make a secure connection to the AI server. Check the endpoint, VPN, or device date."
+            is ConnectException ->
+                "Could not connect to the AI server. Check your connection, VPN, or endpoint."
+            is SocketException ->
+                "The connection to the AI server was closed. Check your connection, VPN, or try again."
+            else -> "Could not reach the AI service. Check your connection and endpoint."
+        }
+        return "$base Details: ${ioDetail(e)}"
     }
 
-    private fun httpErrorMessage(code: Int, body: String): String {
+    private fun ioDetail(e: Throwable): String {
+        val parts = ArrayList<String>()
+        var current: Throwable? = e
+        var depth = 0
+        while (current != null && depth < 3 && parts.size < 3) {
+            val name = current.javaClass.simpleName.ifEmpty { current.javaClass.name }
+            val raw = current.message?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            val text = if (raw.isEmpty()) name else "$name: ${raw.take(120)}"
+            if (parts.none { it == text }) parts += text
+            current = current.cause
+            depth++
+        }
+        return parts.joinToString(" -> ").take(280)
+    }
+
+    private fun httpErrorMessage(reply: HttpReply): String {
+        val code = reply.code
         val base = when (code) {
             401, 403 -> "The AI service rejected the key ($code). Check the key in AI settings."
             404 -> "The AI endpoint or model was not found (404). Check AI settings."
@@ -277,24 +352,60 @@ class OpenAiCompatibleAiService(
             in 500..599 -> "The AI service had a problem ($code). Try again later."
             else -> "The AI service refused the request ($code)."
         }
-        val detail = runCatching {
-            val root = JsonParser.parseString(body).asJsonObject
-            root.getAsJsonObject("error")?.get("message")?.asString
-        }.getOrNull()?.replace(Regex("\\s+"), " ")?.trim()?.take(160)
+        val detail = parseErrorDetail(reply.body) ?: bodySnippet(reply.body).ifEmpty { null }
         return if (detail.isNullOrEmpty()) base else "$base $detail"
     }
 
-    private fun extractContent(body: String): String {
+    private fun parseErrorDetail(body: String): String? = runCatching {
+        val root = JsonParser.parseString(body)
+        val obj = when {
+            root.isJsonObject -> root.asJsonObject
+            root.isJsonArray -> root.asJsonArray.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
+            else -> null
+        } ?: return@runCatching null
+        val error = obj.get("error") ?: return@runCatching null
+        when {
+            error.isJsonObject -> error.asJsonObject.get("message")
+                ?.takeIf { it.isJsonPrimitive }?.asString
+            error.isJsonPrimitive -> error.asString
+            else -> null
+        }
+    }.getOrNull()?.replace(Regex("\\s+"), " ")?.trim()?.take(200)?.ifEmpty { null }
+
+    private fun bodySnippet(body: String): String = body
+        .replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(160)
+
+    private fun unexpectedResponse(reply: HttpReply, lead: String): String {
+        val meta = buildString {
+            append("HTTP ").append(reply.code)
+            reply.contentType?.takeIf { it.isNotBlank() }?.let {
+                append(", ").append(it.substringBefore(';').trim().take(60))
+            }
+        }
+        val snippet = bodySnippet(reply.body)
+        return buildString {
+            append(lead)
+            append(" (").append(meta).append(")")
+            if (snippet.isNotEmpty()) append(" Reply starts with: ").append(snippet)
+        }
+    }
+
+    private fun extractContent(reply: HttpReply): String {
         val root = try {
-            JsonParser.parseString(body).asJsonObject
+            JsonParser.parseString(reply.body).asJsonObject
         } catch (e: Exception) {
-            throw AiException("The AI service returned an unexpected response.")
+            throw AiException(unexpectedResponse(reply, "The AI service returned an unexpected response."))
         }
         val choices = root.getAsJsonArray("choices")
         val first = choices?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
-            ?: throw AiException("The AI service returned no answer. Check the model name in AI settings.")
+            ?: throw AiException(
+                unexpectedResponse(reply, "The AI service returned no answer. Check the model name in AI settings."),
+            )
         val message = first.getAsJsonObject("message")
-            ?: throw AiException("The AI service returned an unexpected response.")
+            ?: throw AiException(unexpectedResponse(reply, "The AI service returned an unexpected response."))
         val content = message.get("content")
             ?: throw AiException("The AI service returned an empty answer. Try again.")
         return when {
@@ -351,6 +462,10 @@ class OpenAiCompatibleAiService(
             Do not answer questions or add commentary. Reply with ONLY the description as plain text, without markdown fences, headings, or notes.
         """.trimIndent()
 
+        private val TLS_1_2_ONLY = ConnectionSpec.Builder(ConnectionSpec.MODERN_TLS)
+            .tlsVersions(TlsVersion.TLS_1_2)
+            .build()
+
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(90, TimeUnit.SECONDS)
@@ -361,5 +476,31 @@ class OpenAiCompatibleAiService(
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
+
+        fun retryClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .writeTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(180, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            // Do not forward the Authorization header through redirects.
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionSpecs(listOf(TLS_1_2_ONLY))
+            .build()
     }
+
+    private data class HttpReply(
+        val code: Int,
+        val body: String,
+        val contentType: String?,
+    ) {
+        val isSuccessful: Boolean get() = code in 200..299
+    }
+
+    private class NetworkFailure(
+        val userMessage: String,
+        val retryable: Boolean = true,
+    ) : Exception(userMessage)
 }
