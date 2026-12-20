@@ -1,5 +1,6 @@
 package com.pdfixer.app.ui
 
+import com.pdfixer.app.domain.model.AiModelInfo
 import com.pdfixer.app.domain.model.AiSettings
 import com.pdfixer.app.domain.model.PendingPreview
 import com.pdfixer.app.domain.model.PdfPage
@@ -40,6 +41,10 @@ data class UiState(
     val photoDescribeError: String? = null,
     val aiTesting: Boolean = false,
     val aiTestStatus: String? = null,
+    val aiModels: List<AiModelInfo> = emptyList(),
+    val aiModelsLoading: Boolean = false,
+    val aiModelsError: String? = null,
+    val aiModelsEndpoint: String = "",
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
 ) {

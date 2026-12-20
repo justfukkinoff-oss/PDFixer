@@ -261,6 +261,15 @@ fun HomeScreen(
             onSave = { endpoint, model, apiKey, removeKey ->
                 viewModel.saveAiSettings(endpoint, model, apiKey, removeKey)
             },
+            models = state.aiModels,
+            modelsLoading = state.aiModelsLoading,
+            modelsError = state.aiModelsError,
+            modelsEndpoint = state.aiModelsEndpoint,
+            onLoadModels = viewModel::fetchAiModels,
+            testing = state.aiTesting,
+            testStatus = state.aiTestStatus,
+            onTest = viewModel::testAiConnection,
+            onClearTest = viewModel::clearAiTestStatus,
         )
     }
 }

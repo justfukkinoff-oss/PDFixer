@@ -35,8 +35,13 @@ import com.pdfixer.app.engine.PreviewBuilder
 import com.pdfixer.app.engine.RuleMapResult
 import com.pdfixer.app.engine.SedPack
 import com.pdfixer.app.engine.TextExporter
+import com.pdfixer.app.engine.ai.AiContextTooLongException
 import com.pdfixer.app.engine.ai.AiException
+import com.pdfixer.app.engine.ai.AiFixPreset
+import com.pdfixer.app.engine.ai.AiModelCatalog
+import com.pdfixer.app.engine.ai.AiRuleParser
 import com.pdfixer.app.engine.ai.AiService
+import com.pdfixer.app.engine.ai.AiTruncatedException
 import com.pdfixer.app.engine.ai.OpenAiCompatibleAiService
 import com.pdfixer.app.ocr.MlKitOcrEngine
 import com.pdfixer.app.ocr.OcrEngine
@@ -47,9 +52,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -59,6 +69,7 @@ import kotlinx.coroutines.withContext
 import java.io.IOException
 import java.net.URL
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -85,6 +96,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var processingJob: Job? = null
     private var exportJob: Job? = null
     private var aiJob: Job? = null
+    private var modelsJob: Job? = null
     private var saveJob: Job? = null
 
     init {
@@ -322,10 +334,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         processingJob?.cancel()
         exportJob?.cancel()
         aiJob?.cancel()
+        modelsJob?.cancel()
         saveJob?.cancel()
         processingJob = null
         exportJob = null
         aiJob = null
+        modelsJob = null
         undoStack.clear()
         redoStack.clear()
         lastTypingKey = null
@@ -348,6 +362,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 photoDescribeError = null,
                 aiTesting = false,
                 aiTestStatus = null,
+                aiModelsLoading = false,
+                aiModelsError = null,
                 aiBusyLabel = null,
                 canUndo = false,
                 canRedo = false,
@@ -864,7 +880,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val image = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
                         ?: throw AiException("Could not read the image for page ${page.index}.")
-                    descriptions[page.index] = aiService.describeImage(image, prompt, settings, key)
+                    descriptions[page.index] = aiService.describeImage(image, prompt, settings, key) { chars ->
+                        _uiState.update { current ->
+                            if (current.aiBusyLabel == null) current else current.copy(
+                                aiBusyLabel = "Describing page ${page.index}: ${position + 1} of ${targets.size} · $chars characters received",
+                            )
+                        }
+                    }
                 }
                 val latest = _uiState.value
                 if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
@@ -876,7 +898,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         pages = pagesSnapshot,
                         descriptions = descriptions,
                         title = "AI description for ${descriptions.size} $pageWord",
-                        explanation = "The description is added as invisible searchable text over the page image. The image itself does not change. Check the before/after preview, then tap Apply changes.",
+                        explanation = "The page images were sent to ${settings.providerName} (${settings.model}). The description is added as invisible searchable text over the page image. The image itself does not change. Check the before/after preview, then tap Apply changes.",
                         sourceLabel = "AI suggestion",
                     )
                 }
@@ -901,31 +923,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    /** Fixes the whole document with AI using the user's own instruction. */
+    /** Fixes the whole document with AI using the custom instruction text box. */
     fun startAiFix() {
+        startAiFix(_uiState.value.aiFixInstruction)
+    }
+
+    /**
+     * Cleans OCR text with AI using each page image plus its OCR text. The page
+     * images go only to the chosen provider and the result waits in the preview.
+     */
+    fun startAiCleanupWithImages(preset: AiFixPreset) {
         val state = _uiState.value
         if (state.screen != AppScreen.EDITOR || state.pages.isEmpty()) return
-        val instruction = state.aiFixInstruction.trim()
-        if (instruction.isEmpty()) {
-            _uiState.update { it.copy(aiFixError = "Type what the AI should fix first.") }
-            return
-        }
         if (!state.aiSettings.hasKey) {
             _uiState.update { it.copy(aiFixError = "Add an AI key in AI settings first.") }
             return
         }
         if (state.aiBusyLabel != null) return
         val pagesSnapshot = state.pages
-        val sourceText = state.editorText.ifEmpty { DocumentTextCodec.encode(pagesSnapshot) }.trim()
-        if (sourceText.isEmpty()) {
-            _uiState.update { it.copy(aiFixError = "There is no text to fix yet.") }
+        val targets = pagesSnapshot.filter { page -> page.lines.any { it.text.isNotBlank() } }
+        if (targets.isEmpty()) {
+            _uiState.update {
+                it.copy(aiFixError = "There is no OCR text to clean. Use \"Describe photo pages\" for pages with no text.")
+            }
             return
         }
-        val chunks = DocumentTextCodec.splitIntoAiChunks(sourceText, AI_CHUNK_CHARS)
+        val settings = state.aiSettings
         aiJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
-                    aiBusyLabel = "Fixing text with AI: part 1 of ${chunks.size}…",
+                    aiBusyLabel = "Cleaning with AI (page image + text): preparing ${targets.size} ${if (targets.size == 1) "page" else "pages"}…",
                     aiFixError = null,
                     nlError = null,
                 )
@@ -933,31 +960,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
                     ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
-                val settings = _uiState.value.aiSettings
-                val parts = ArrayList<String>(chunks.size)
-                for ((index, chunk) in chunks.withIndex()) {
-                    currentCoroutineContext().ensureActive()
-                    _uiState.update {
-                        it.copy(aiBusyLabel = "Fixing text with AI: part ${index + 1} of ${chunks.size}…")
-                    }
-                    parts += aiService.fixText(chunk, instruction, settings, key)
+                val doneCount = AtomicInteger(0)
+                val results: List<Pair<Int, List<String>>> = coroutineScope {
+                    val gate = Semaphore(AI_PARALLEL_REQUESTS)
+                    targets.map { page ->
+                        async(ioDispatcher) {
+                            gate.withPermit {
+                                currentCoroutineContext().ensureActive()
+                                val image = AiImageEncoder.encodeForAi(page.imagePath)
+                                    ?: throw AiException("Could not read the page image for page ${page.index}.")
+                                val cleaned = aiService.cleanPage(
+                                    pageText = page.text(),
+                                    pageImageJpeg = image,
+                                    settings = settings,
+                                    apiKey = key,
+                                    instruction = preset.instruction,
+                                    onProgress = { chars ->
+                                        val done = doneCount.get()
+                                        _uiState.update { current ->
+                                            if (current.aiBusyLabel == null) current else current.copy(
+                                                aiBusyLabel = "Cleaning with AI (page image + text): page ${page.index} · $chars characters received · $done of ${targets.size} pages done",
+                                            )
+                                        }
+                                    },
+                                )
+                                val done = doneCount.incrementAndGet()
+                                _uiState.update { current ->
+                                    if (current.aiBusyLabel == null) current else current.copy(
+                                        aiBusyLabel = "Cleaning with AI (page image + text): $done of ${targets.size} pages done",
+                                    )
+                                }
+                                page.index to cleaned
+                            }
+                        }
+                    }.awaitAll()
                 }
-                val fixedText = parts.joinToString("\n").trim()
                 val latest = _uiState.value
                 if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
-                    throw AiException("The document changed while AI was working. Ask again to fix the latest text.")
+                    throw AiException("The document changed while AI was working. Try again to clean the latest text.")
                 }
-                if (fixedText == sourceText) {
-                    _uiState.update { it.copy(aiBusyLabel = null) }
-                    postMessage("AI found nothing to change.")
-                    return@launch
-                }
+                val cleanedMap = results.toMap()
                 val preview = withContext(Dispatchers.Default) {
-                    PreviewBuilder.forDocumentClean(
+                    PreviewBuilder.forPagesClean(
                         pages = pagesSnapshot,
-                        fixedText = fixedText,
-                        title = "AI fix: ${instruction.take(60)}",
-                        explanation = "Check the before/after changes across the whole document. If a page line count changed a lot, its exported PDF uses a clean single-column text layer while the page image stays the same.",
+                        cleanedLinesByPage = cleanedMap,
+                        title = "AI cleanup: ${preset.title}",
+                        explanation = "Each page image and its OCR text were sent to ${settings.providerName} (${settings.model}). Check the before/after changes. If a page line count changed a lot, its exported PDF uses a clean single-column text layer while the page image stays the same.",
                         sourceLabel = "AI suggestion",
                     )
                 }
@@ -974,6 +1022,175 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * Fixes the whole document as text with AI. The request size comes from the
+     * selected model's real context and output limits, so a normal document goes
+     * in one request. If a provider says the input is too long or the reply was
+     * cut off, only that part is split and retried.
+     */
+    fun startAiFix(instructionText: String) {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR || state.pages.isEmpty()) return
+        val instruction = instructionText.trim()
+        if (instruction.isEmpty()) {
+            _uiState.update { it.copy(aiFixError = "Pick a preset or type what the AI should fix first.") }
+            return
+        }
+        if (!state.aiSettings.hasKey) {
+            _uiState.update { it.copy(aiFixError = "Add an AI key in AI settings first.") }
+            return
+        }
+        if (state.aiBusyLabel != null) return
+        val pagesSnapshot = state.pages
+        val sourceText = state.editorText.ifEmpty { DocumentTextCodec.encode(pagesSnapshot) }.trim()
+        if (sourceText.isEmpty()) {
+            _uiState.update { it.copy(aiFixError = "There is no text to fix yet.") }
+            return
+        }
+        val settings = state.aiSettings
+        val modelInfo = state.aiModels.firstOrNull { it.id.equals(settings.model, ignoreCase = true) }
+        val maxChars = AiModelCatalog.maxFixChunkChars(
+            model = settings.model,
+            contextTokens = modelInfo?.contextTokens,
+            maxOutputTokens = modelInfo?.maxOutputTokens,
+        )
+        val chunks = DocumentTextCodec.splitIntoAiChunks(sourceText, maxChars)
+        val requestWord = if (chunks.size == 1) "one request" else "${chunks.size} requests"
+        aiJob = viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    aiBusyLabel = "Fixing with AI (text only): sending ${formatCount(sourceText.length)} characters in $requestWord…",
+                    aiFixError = null,
+                    nlError = null,
+                )
+            }
+            try {
+                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
+                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val fixedParts: List<String> = coroutineScope {
+                    val gate = Semaphore(AI_PARALLEL_REQUESTS)
+                    chunks.mapIndexed { index, chunk ->
+                        async(ioDispatcher) {
+                            fixChunkAdaptive(
+                                chunk = chunk,
+                                instruction = instruction,
+                                settings = settings,
+                                key = key,
+                                gate = gate,
+                                depth = 0,
+                                partLabel = if (chunks.size == 1) "whole document" else "part ${index + 1} of ${chunks.size}",
+                            )
+                        }
+                    }.awaitAll()
+                }
+                val fixedText = fixedParts.joinToString("\n").trim()
+                val latest = _uiState.value
+                if (latest.screen != AppScreen.EDITOR || latest.pages != pagesSnapshot) {
+                    throw AiException("The document changed while AI was working. Ask again to fix the latest text.")
+                }
+                if (fixedText == sourceText) {
+                    _uiState.update { it.copy(aiBusyLabel = null) }
+                    postMessage("AI found nothing to change.")
+                    return@launch
+                }
+                val preview = withContext(Dispatchers.Default) {
+                    PreviewBuilder.forDocumentClean(
+                        pages = pagesSnapshot,
+                        fixedText = fixedText,
+                        title = "AI fix: ${instruction.take(60)}",
+                        explanation = "Text only: the document text was sent to ${settings.providerName} (${settings.model}) in $requestWord. Check the before/after changes. If a page line count changed a lot, its exported PDF uses a clean single-column text layer while the page image stays the same.",
+                        sourceLabel = "AI suggestion",
+                    )
+                }
+                _uiState.update { it.copy(pendingPreview = preview, aiBusyLabel = null, aiFixError = null) }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiBusyLabel = null) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiBusyLabel = null,
+                        aiFixError = e.message?.takeIf { msg -> msg.isNotBlank() } ?: "The AI request failed. Try again.",
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun fixChunkAdaptive(
+        chunk: String,
+        instruction: String,
+        settings: AiSettings,
+        key: String,
+        gate: Semaphore,
+        depth: Int,
+        partLabel: String,
+    ): String {
+        try {
+            val reply = gate.withPermit {
+                aiService.fixText(
+                    text = chunk,
+                    instruction = instruction,
+                    settings = settings,
+                    apiKey = key,
+                    onProgress = { chars ->
+                        _uiState.update { current ->
+                            if (current.aiBusyLabel == null) current else current.copy(
+                                aiBusyLabel = "Fixing with AI (text only): $partLabel · ${formatCount(chars)} characters received",
+                            )
+                        }
+                    },
+                )
+            }
+            val fixed = AiRuleParser.parseCleanedText(reply)
+            if (!DocumentTextCodec.keepsPageMarkers(chunk, fixed)) {
+                val halves = if (depth < MAX_AI_SPLIT_DEPTH) DocumentTextCodec.splitForRetry(chunk) else null
+                if (halves != null) {
+                    return fixSplitHalves(halves, instruction, settings, key, gate, depth, partLabel)
+                }
+                throw AiException("The AI reply changed or removed the page breaks, so nothing was changed. Try again.")
+            }
+            return fixed
+        } catch (e: AiTruncatedException) {
+            val halves = if (depth < MAX_AI_SPLIT_DEPTH) DocumentTextCodec.splitForRetry(chunk) else null
+            if (halves != null) return fixSplitHalves(halves, instruction, settings, key, gate, depth, partLabel)
+            throw AiException("The AI reply was cut off at this model's output limit. Pick a model with a larger output limit, or use a page-image cleanup.")
+        } catch (e: AiContextTooLongException) {
+            val halves = if (depth < MAX_AI_SPLIT_DEPTH) DocumentTextCodec.splitForRetry(chunk) else null
+            if (halves != null) return fixSplitHalves(halves, instruction, settings, key, gate, depth, partLabel)
+            throw AiException("The text is longer than this model's context window. Pick a model with a larger context window, or load the model list to use its real limits.")
+        }
+    }
+
+    private suspend fun fixSplitHalves(
+        halves: Pair<String, String>,
+        instruction: String,
+        settings: AiSettings,
+        key: String,
+        gate: Semaphore,
+        depth: Int,
+        partLabel: String,
+    ): String {
+        _uiState.update { current ->
+            if (current.aiBusyLabel == null) current else current.copy(
+                aiBusyLabel = "Fixing with AI (text only): $partLabel was too large for one reply, retrying in 2 smaller parts…",
+            )
+        }
+        val first = fixChunkAdaptive(halves.first, instruction, settings, key, gate, depth + 1, partLabel)
+        val second = fixChunkAdaptive(halves.second, instruction, settings, key, gate, depth + 1, partLabel)
+        return first + "\n" + second
+    }
+
+    private fun formatCount(value: Int): String {
+        val digits = value.toString()
+        val out = StringBuilder()
+        for ((position, char) in digits.withIndex()) {
+            if (position > 0 && (digits.length - position) % 3 == 0) out.append(',')
+            out.append(char)
+        }
+        return out.toString()
     }
 
     private fun previewRules(
@@ -1041,22 +1258,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             PreviewKind.PAGE_CLEAN -> {
-                val index = preview.pageIndex
-                if (index == null) {
+                val cleanups: Map<Int, List<String>> = when {
+                    preview.pageCleanups.isNotEmpty() -> preview.pageCleanups
+                    preview.pageIndex != null -> mapOf(preview.pageIndex to preview.cleanedLines)
+                    else -> emptyMap()
+                }
+                if (cleanups.isEmpty()) {
                     _uiState.update { it.copy(pendingPreview = null) }
+                    postMessage("No changes to apply.")
                     return
                 }
                 val newPages = state.pages.map { page ->
-                    if (page.index == index) CleanupEngine.replacePageWithLines(page, preview.cleanedLines) else page
+                    cleanups[page.index]?.let { lines -> CleanupEngine.replacePageWithLines(page, lines) } ?: page
                 }
                 _uiState.update { it.copy(pendingPreview = null) }
                 if (newPages == state.pages) {
                     postMessage("No changes to apply.")
                     return
                 }
+                val pageWord = if (cleanups.size == 1) "page" else "${cleanups.size} pages"
                 commitPages(
                     newPages = newPages,
-                    message = "AI cleanup applied to page $index.",
+                    message = "AI cleanup applied to $pageWord.",
                     clearSelection = true,
                     immediateSave = true,
                 )
@@ -1287,7 +1510,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
             result.onSuccess { settings ->
-                _uiState.update { it.copy(aiSettings = settings, aiTestStatus = null, aiTesting = false, aiFixError = null) }
+                val endpointChanged = !_uiState.value.aiSettings.endpoint.trim().equals(cleanEndpoint, ignoreCase = true)
+                _uiState.update {
+                    it.copy(
+                        aiSettings = settings,
+                        aiTestStatus = null,
+                        aiTesting = false,
+                        aiFixError = null,
+                        aiModels = if (endpointChanged) emptyList() else it.aiModels,
+                        aiModelsEndpoint = if (endpointChanged) "" else it.aiModelsEndpoint,
+                        aiModelsError = if (endpointChanged) null else it.aiModelsError,
+                        aiModelsLoading = if (endpointChanged) false else it.aiModelsLoading,
+                    )
+                }
                 postMessage(
                     when {
                         removeKey -> "AI key removed from this device."
@@ -1299,6 +1534,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 postMessage("Could not save AI settings: ${it.message ?: "unknown error"}")
             }
         }
+    }
+
+    /** Loads the provider's model list so the user can search and pick a model. */
+    fun fetchAiModels(endpointText: String, apiKey: String?) {
+        val endpoint = AiModelCatalog.chatUrlFor(endpointText)
+        val url = runCatching { URL(endpoint) }.getOrNull()
+        if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+            _uiState.update { it.copy(aiModelsError = "Enter a valid https:// endpoint URL first.") }
+            return
+        }
+        modelsJob?.cancel()
+        modelsJob = viewModelScope.launch {
+            _uiState.update { it.copy(aiModelsLoading = true, aiModelsError = null) }
+            try {
+                val key = withContext(ioDispatcher) {
+                    apiKey?.trim()?.takeIf { it.isNotEmpty() } ?: secureKeyStore.loadApiKey()
+                } ?: throw AiException("Enter your API key first so PDFixer can load the model list.")
+                val models = aiService.listModels(endpoint, key)
+                _uiState.update {
+                    it.copy(
+                        aiModels = models,
+                        aiModelsEndpoint = AiModelCatalog.chatUrlFor(endpoint),
+                        aiModelsLoading = false,
+                        aiModelsError = null,
+                    )
+                }
+            } catch (ce: CancellationException) {
+                _uiState.update { it.copy(aiModelsLoading = false) }
+                throw ce
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        aiModelsLoading = false,
+                        aiModelsError = e.message?.takeIf { msg -> msg.isNotBlank() }
+                            ?: "Could not load the model list. Try again.",
+                    )
+                }
+            }
+        }
+    }
+
+    fun clearAiModelsError() {
+        _uiState.update { it.copy(aiModelsError = null) }
     }
 
     /** Tests the endpoint, model and key typed in AI settings. Nothing is saved. */
@@ -1490,6 +1768,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         processingJob?.cancel()
         exportJob?.cancel()
         aiJob?.cancel()
+        modelsJob?.cancel()
         saveJob?.cancel()
         runCatching { ocrEngine.close() }
         super.onCleared()
@@ -1503,6 +1782,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val MAX_HISTORY = 30
         private const val TYPING_COALESCE_MS = 1500L
         private const val MAX_PACK_BYTES = 256 * 1024
-        private const val AI_CHUNK_CHARS = 5000
+        private const val AI_PARALLEL_REQUESTS = 2
+        private const val MAX_AI_SPLIT_DEPTH = 4
     }
 }

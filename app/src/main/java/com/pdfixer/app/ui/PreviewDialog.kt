@@ -1,5 +1,6 @@
 package com.pdfixer.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -50,8 +51,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.pdfixer.app.domain.model.PagePreview
 import com.pdfixer.app.domain.model.PendingPreview
 import com.pdfixer.app.domain.model.PreviewKind
@@ -83,12 +82,13 @@ internal fun SourceTag(text: String, modifier: Modifier = Modifier) {
 }
 
 /**
- * Mandatory before/after preview for natural-language rules, saved rules, and
- * AI suggestions. "Apply changes" is the only path that edits the document.
+ * Mandatory before/after preview. "Apply changes" is the only path that edits
+ * the document.
  *
- * The dialog draws edge to edge, so it applies the safe-drawing insets itself.
- * The header and the Cancel / Apply buttons stay fixed above the navigation bar
- * while the explanation and diff cards scroll between them.
+ * This screen is drawn inside the main app window, not in a separate dialog
+ * window. It pads itself with the real window safe insets, and the summary, the
+ * diff cards, and the Cancel / Apply buttons all live in one scrolling list, so
+ * the buttons stay reachable above the navigation bar on every screen size.
  */
 @Composable
 fun PreviewDialog(
@@ -102,160 +102,164 @@ fun PreviewDialog(
     val pageWord = if (preview.pageChanges.size == 1) "page" else "pages"
     val canSaveRule = preview.kind == PreviewKind.RULES && preview.recipes.isNotEmpty()
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false,
-        ),
-    ) {
-        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(
+    BackHandler { onDismiss() }
+
+    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+        ) {
+            Row(
                 modifier = Modifier
-                    .fillMaxSize()
-                    .windowInsetsPadding(WindowInsets.safeDrawing),
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = "Before / After preview",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            SourceTag(preview.sourceLabel)
-                        }
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = preview.title,
-                            style = MaterialTheme.typography.titleLarge,
+                            text = "Before / After preview",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary,
                             fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
                         )
+                        Spacer(Modifier.width(8.dp))
+                        SourceTag(preview.sourceLabel)
                     }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close preview")
-                    }
+                    Text(
+                        text = preview.title,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                HorizontalDivider()
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Close preview")
+                }
+            }
+            HorizontalDivider()
 
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    item(key = "summary") {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                text = preview.explanation,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Surface(
-                                color = if (hasChanges) {
-                                    MaterialTheme.colorScheme.secondaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.surfaceVariant
-                                },
-                                shape = RoundedCornerShape(14.dp),
+            LazyColumn(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "summary") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = preview.explanation,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Surface(
+                            color = if (hasChanges) {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth().padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Icon(
-                                        imageVector = if (hasChanges) Icons.Rounded.AutoFixHigh else Icons.Rounded.Info,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp),
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                    Spacer(Modifier.width(8.dp))
-                                    Text(
-                                        text = if (hasChanges) {
-                                            "Nothing has changed yet. ${preview.totalReplacements} $changeWord on ${preview.pageChanges.size} $pageWord. Check the diff, then tap Apply changes."
-                                        } else {
-                                            "No changes found. Nothing will be changed."
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (hasChanges) {
-                        items(preview.pageChanges, key = { it.pageIndex }) { change ->
-                            PageDiffCard(change)
-                        }
-                    } else {
-                        item(key = "no_changes") {
-                            Box(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
+                                Icon(
+                                    imageVector = if (hasChanges) Icons.Rounded.AutoFixHigh else Icons.Rounded.Info,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                                Spacer(Modifier.width(8.dp))
                                 Text(
-                                    text = "The text already looks clean for this fix.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center,
+                                    text = when {
+                                        !hasChanges -> "No changes found. Nothing will be changed."
+                                        preview.kind == PreviewKind.RULES ->
+                                            "Nothing has changed yet. ${preview.totalReplacements} $changeWord on ${preview.pageChanges.size} $pageWord. Check the diff, then tap Apply changes."
+                                        else ->
+                                            "Nothing has changed yet. ${preview.pageChanges.size} $pageWord ${if (preview.pageChanges.size == 1) "has" else "have"} changes. Check the diff, then tap Apply changes."
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
                                 )
                             }
                         }
                     }
                 }
 
-                Surface(
-                    tonalElevation = 3.dp,
-                    color = MaterialTheme.colorScheme.surface,
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                if (hasChanges) {
+                    items(preview.pageChanges, key = { it.pageIndex }) { change ->
+                        PageDiffCard(change)
+                    }
+                } else {
+                    item(key = "no_changes") {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 28.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "The text already looks clean for this fix.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                }
+
+                item(key = "actions") {
+                    Surface(
+                        tonalElevation = 2.dp,
+                        shape = RoundedCornerShape(18.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                     ) {
-                        if (canSaveRule) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                        ) {
+                            if (canSaveRule) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { saveRules = !saveRules }
+                                        .padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(checked = saveRules, onCheckedChange = { saveRules = it })
+                                    Spacer(Modifier.width(4.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("Also save to my rules", style = MaterialTheme.typography.labelLarge)
+                                        Text(
+                                            text = "Reuse this fix later from the Saved rules drawer.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                            }
                             Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable { saveRules = !saveRules }
-                                    .padding(vertical = 2.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Checkbox(checked = saveRules, onCheckedChange = { saveRules = it })
-                                Spacer(Modifier.width(4.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("Also save to my rules", style = MaterialTheme.typography.labelLarge)
-                                    Text(
-                                        text = "Reuse this fix later from the Saved rules drawer.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
+                                TextButton(onClick = onDismiss) { Text("Cancel") }
+                                Spacer(Modifier.width(8.dp))
+                                Button(onClick = { onApply(saveRules) }, enabled = hasChanges) {
+                                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Apply changes")
                                 }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            TextButton(onClick = onDismiss) { Text("Cancel") }
-                            Spacer(Modifier.width(8.dp))
-                            Button(onClick = { onApply(saveRules) }, enabled = hasChanges) {
-                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Apply changes")
                             }
                         }
                     }
+                }
+
+                item(key = "bottom_space") {
+                    Spacer(Modifier.height(8.dp))
                 }
             }
         }

@@ -346,24 +346,44 @@ object PreviewBuilder {
         title: String,
         explanation: String,
         sourceLabel: String,
+    ): PendingPreview = forPagesClean(
+        pages = listOf(page),
+        cleanedLinesByPage = mapOf(page.index to cleanedLines),
+        title = title,
+        explanation = explanation,
+        sourceLabel = sourceLabel,
+    )
+
+    /** Builds a preview for AI page cleanup across one or more pages. */
+    fun forPagesClean(
+        pages: List<PdfPage>,
+        cleanedLinesByPage: Map<Int, List<String>>,
+        title: String,
+        explanation: String,
+        sourceLabel: String,
     ): PendingPreview {
-        val before = page.text()
-        val newPage = CleanupEngine.replacePageWithLines(page, cleanedLines)
-        val after = newPage.text()
-        val changes = if (before != after) {
-            listOf(PagePreview(page.index, before, after))
-        } else {
-            emptyList()
+        val changes = ArrayList<PagePreview>()
+        val applied = LinkedHashMap<Int, List<String>>()
+        for (page in pages) {
+            val cleaned = cleanedLinesByPage[page.index] ?: continue
+            val before = page.text()
+            val after = CleanupEngine.replacePageWithLines(page, cleaned).text()
+            if (before != after) {
+                changes += PagePreview(page.index, before, after)
+                applied[page.index] = cleaned
+            }
         }
+        val firstIndex = applied.keys.firstOrNull()
         return PendingPreview(
             title = title,
             explanation = explanation,
             kind = PreviewKind.PAGE_CLEAN,
             sourceLabel = sourceLabel,
             pageChanges = changes,
-            totalReplacements = if (changes.isEmpty()) 0 else 1,
-            cleanedLines = cleanedLines,
-            pageIndex = page.index,
+            totalReplacements = changes.size,
+            cleanedLines = firstIndex?.let { applied[it] } ?: emptyList(),
+            pageIndex = firstIndex,
+            pageCleanups = applied,
         )
     }
 }

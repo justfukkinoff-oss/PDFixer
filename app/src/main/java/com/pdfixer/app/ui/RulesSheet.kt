@@ -2,25 +2,18 @@ package com.pdfixer.app.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FileOpen
@@ -29,19 +22,15 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.ListAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,8 +47,11 @@ import com.pdfixer.app.domain.model.SavedRule
 /**
  * Optional advanced drawer. Import/export uses simple rule-pack text files; the
  * main editing screen never asks the user to write regex or sed.
+ *
+ * It is drawn as an in-window overlay with safe insets and a scrolling body, so
+ * all buttons stay reachable above the navigation bar.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RulesSheet(
     rules: List<SavedRule>,
@@ -72,21 +64,12 @@ fun RulesSheet(
     onImportPack: () -> Unit,
     onExportPack: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val enabledCount = rules.count { it.enabled }
     var pendingDelete by remember { mutableStateOf<SavedRule?>(null) }
 
-    ModalBottomSheet(
+    AppDialog(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight()
-                .navigationBarsPadding()
-                .padding(horizontal = 18.dp),
-        ) {
+        title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Rounded.Tune, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
@@ -98,17 +81,18 @@ fun RulesSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Close saved rules")
-                }
             }
-            Spacer(Modifier.height(8.dp))
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
                 text = "Rules are saved fixes. Turn rules on or off, change their order with the arrows, then apply all enabled rules. Top rules run first, and a before/after preview always comes first.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(10.dp))
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -129,44 +113,36 @@ fun RulesSheet(
                     Text("Export pack")
                 }
             }
-            Spacer(Modifier.height(8.dp))
             Text(
                 text = "Import and export use simple rule pack (.sed) text files. You never need to type commands. Packs are useful for sharing fixes with another PDFixer user.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            Spacer(Modifier.height(10.dp))
 
             if (rules.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentAlignment = Alignment.Center,
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth().padding(24.dp),
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(24.dp)) {
-                        Icon(
-                            imageVector = Icons.Rounded.ListAlt,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(44.dp),
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        Text("No saved rules yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = "Select text in the editor and choose \"Save as personal fix rule\", apply an offline phrase with \"Also save to my rules\" checked, or import a rule pack.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center,
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.ListAlt,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(44.dp),
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text("No saved rules yet", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Apply an offline phrase with \"Also save to my rules\" checked, ask AI for a rule and save it, or import a rule pack.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                    )
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(top = 2.dp, bottom = 20.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    itemsIndexed(rules, key = { _, rule -> rule.id }) { index, rule ->
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    rules.forEachIndexed { index, rule ->
                         RuleCard(
                             rule = rule,
                             index = index,
@@ -180,16 +156,17 @@ fun RulesSheet(
                     }
                 }
             }
+            Spacer(Modifier.size(4.dp))
         }
     }
 
     val deleteTarget = pendingDelete
     if (deleteTarget != null) {
-        AlertDialog(
+        AppDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("Remove this rule?") },
-            text = {
-                Text("“${deleteTarget.recipe.title}” will be removed from your saved rules. Pages that already changed stay changed (Undo still works).")
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
             },
             confirmButton = {
                 TextButton(
@@ -201,10 +178,9 @@ fun RulesSheet(
                     Text("Remove", color = MaterialTheme.colorScheme.error)
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
-            },
-        )
+        ) {
+            Text("“${deleteTarget.recipe.title}” will be removed from your saved rules. Pages that already changed stay changed (Undo still works).")
+        }
     }
 }
 

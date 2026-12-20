@@ -2,10 +2,14 @@ package com.pdfixer.app.engine.ai
 
 import android.util.Base64
 import com.google.gson.JsonArray
+import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.pdfixer.app.domain.model.AiModelInfo
 import com.pdfixer.app.domain.model.AiSettings
 import com.pdfixer.app.domain.model.RuleRecipe
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Call
 import okhttp3.Callback
@@ -19,6 +23,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.TlsVersion
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -34,28 +39,50 @@ import kotlin.coroutines.resumeWithException
  * The request goes straight from the phone to the OpenAI-compatible endpoint
  * chosen by the user. There is no PDFixer server. The API key is read from
  * Android Keystore-backed storage just before the call and is never logged.
+ *
+ * Chat requests use server-sent event streaming, so the reply starts arriving
+ * as soon as the model writes it. A slow model no longer looks frozen, and a
+ * long reply does not hit a read timeout. If a provider ignores streaming and
+ * replies with plain JSON, that reply is accepted too.
  */
 interface AiService {
+    /** Loads the model list from the provider's /models endpoint. */
+    suspend fun listModels(endpoint: String, apiKey: String): List<AiModelInfo>
+
     suspend fun interpretRule(
         instruction: String,
         sampleText: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit = {},
     ): List<RuleRecipe>
 
+    /**
+     * Cleans one page. When [pageImageJpeg] is given, the page image and the
+     * OCR text are both sent so a vision model can correct misread words.
+     * [instruction] is an optional focus instruction (for example a preset).
+     */
     suspend fun cleanPage(
         pageText: String,
         pageImageJpeg: ByteArray?,
         settings: AiSettings,
         apiKey: String,
+        instruction: String? = null,
+        onProgress: (Int) -> Unit = {},
     ): List<String>
 
-    /** Fixes a block of OCR text using the user's own plain-English instruction. */
+    /**
+     * Fixes a block of text using the user's instruction. Throws
+     * [AiTruncatedException] when the reply stops at the output limit and
+     * [AiContextTooLongException] when the input is longer than the model's
+     * context window, so the caller can split the block and retry.
+     */
     suspend fun fixText(
         text: String,
         instruction: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit = {},
     ): String
 
     /** Sends one page image to a vision-capable model and returns a detailed description. */
@@ -64,6 +91,7 @@ interface AiService {
         instruction: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit = {},
     ): String
 
     /** Sends a tiny request to check the endpoint, model and key. */
@@ -75,11 +103,71 @@ class OpenAiCompatibleAiService(
     private val fallbackClient: OkHttpClient = retryClient(),
 ) : AiService {
 
+    override suspend fun listModels(endpoint: String, apiKey: String): List<AiModelInfo> {
+        val key = apiKey.trim()
+        if (key.isEmpty()) throw AiException("Enter your API key first so PDFixer can load the model list.")
+        val modelsUrl = AiModelCatalog.modelsUrlFor(endpoint).toHttpUrlOrNull()
+            ?: throw AiException("The AI endpoint is not a valid URL. Check AI settings.")
+        if (!modelsUrl.isHttps) {
+            throw AiException("Use an https:// endpoint so your key is sent encrypted.")
+        }
+        val builder = Request.Builder()
+            .url(modelsUrl)
+            .header("Authorization", "Bearer $key")
+            .header("Accept", "application/json")
+            .header("User-Agent", USER_AGENT)
+            .get()
+        if (modelsUrl.host.equals("api.anthropic.com", ignoreCase = true)) {
+            builder.header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+        }
+        val request = builder.build()
+        var fallbackUsed = false
+        var attempts = 0
+        while (true) {
+            attempts += 1
+            val httpClient = quickClient(if (fallbackUsed) fallbackClient else client)
+            try {
+                val reply = executeSimple(httpClient, request)
+                if (reply.code !in 200..299) {
+                    val failure = HttpFailure(reply.code, reply.body, parseRetryAfter(reply.retryAfter))
+                    if (isRetryableHttp(reply.code) && attempts <= MAX_HTTP_RETRIES) {
+                        val wait = retryDelayMs(failure, attempts - 1)
+                        if (wait != null) {
+                            delay(wait)
+                            continue
+                        }
+                    }
+                    throw AiException(httpErrorMessage(failure))
+                }
+                val models = AiModelCatalog.parseModelList(reply.body)
+                if (models.isEmpty()) {
+                    throw AiException("The provider returned an empty model list. Type the model name in AI settings instead.")
+                }
+                return models
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: NetworkFailure) {
+                if (!e.retryable) throw AiException(e.userMessage)
+                if (!fallbackUsed) {
+                    fallbackUsed = true
+                    continue
+                }
+                if (attempts <= 2) {
+                    delay(400L * attempts)
+                    continue
+                }
+                throw AiException(e.userMessage)
+            }
+        }
+    }
+
     override suspend fun interpretRule(
         instruction: String,
         sampleText: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit,
     ): List<RuleRecipe> {
         val userText = buildString {
             append("Instruction: ").append(instruction.trim()).append("\n\n")
@@ -91,7 +179,8 @@ class OpenAiCompatibleAiService(
             apiKey = apiKey,
             systemPrompt = RULE_SYSTEM_PROMPT,
             userText = userText,
-            imageJpeg = null,
+            images = emptyList(),
+            onProgress = onProgress,
         )
         return AiRuleParser.parseRules(reply)
     }
@@ -101,14 +190,24 @@ class OpenAiCompatibleAiService(
         pageImageJpeg: ByteArray?,
         settings: AiSettings,
         apiKey: String,
+        instruction: String?,
+        onProgress: (Int) -> Unit,
     ): List<String> {
-        val userText = "OCR text for this page:\n\n" + pageText.take(MAX_PAGE_CHARS)
+        val userText = buildString {
+            val focus = instruction?.trim().orEmpty()
+            if (focus.isNotEmpty()) {
+                append("What to focus on: ").append(focus).append("\n\n")
+            }
+            append("OCR text for this page:\n\n")
+            append(pageText.take(MAX_PAGE_CHARS))
+        }
         val reply = chat(
             settings = settings,
             apiKey = apiKey,
             systemPrompt = CLEAN_SYSTEM_PROMPT,
             userText = userText,
-            imageJpeg = pageImageJpeg,
+            images = listOfNotNull(pageImageJpeg),
+            onProgress = onProgress,
         )
         return AiRuleParser.parseCleanedLines(reply)
     }
@@ -118,20 +217,21 @@ class OpenAiCompatibleAiService(
         instruction: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit,
     ): String {
         val userText = buildString {
             append("What to fix: ").append(instruction.trim()).append("\n\n")
             append("Text to fix:\n\n")
             append(text)
         }
-        val reply = chat(
+        return chat(
             settings = settings,
             apiKey = apiKey,
             systemPrompt = FIX_TEXT_SYSTEM_PROMPT,
             userText = userText,
-            imageJpeg = null,
+            images = emptyList(),
+            onProgress = onProgress,
         )
-        return AiRuleParser.parseCleanedText(reply)
     }
 
     override suspend fun describeImage(
@@ -139,6 +239,7 @@ class OpenAiCompatibleAiService(
         instruction: String,
         settings: AiSettings,
         apiKey: String,
+        onProgress: (Int) -> Unit,
     ): String {
         val userText = buildString {
             append("Look at the attached page image.\n\n")
@@ -150,7 +251,8 @@ class OpenAiCompatibleAiService(
             apiKey = apiKey,
             systemPrompt = DESCRIBE_SYSTEM_PROMPT,
             userText = userText,
-            imageJpeg = pageImageJpeg,
+            images = listOf(pageImageJpeg),
+            onProgress = onProgress,
         )
         return AiRuleParser.parseDescription(reply)
     }
@@ -159,9 +261,9 @@ class OpenAiCompatibleAiService(
         val reply = chat(
             settings = settings,
             apiKey = apiKey,
-            systemPrompt = "You are a connection test. Reply with the single word OK.",
-            userText = "Reply OK.",
-            imageJpeg = null,
+            systemPrompt = "You are a connection test. Reply with exactly: OK",
+            userText = "Reply with exactly: OK",
+            images = emptyList(),
             quick = true,
         )
         return reply.trim().take(120).ifEmpty { "OK" }
@@ -172,23 +274,132 @@ class OpenAiCompatibleAiService(
         apiKey: String,
         systemPrompt: String,
         userText: String,
-        imageJpeg: ByteArray?,
+        images: List<ByteArray>,
         quick: Boolean = false,
+        onProgress: (Int) -> Unit = {},
     ): String {
         val key = apiKey.trim()
         if (key.isEmpty()) throw AiException("No AI key is saved. Add one in AI settings first.")
         val endpoint = settings.endpoint.trim()
-        val url = endpoint.toHttpUrlOrNull()
+        val url = AiModelCatalog.chatUrlFor(endpoint).toHttpUrlOrNull()
             ?: throw AiException("The AI endpoint is not a valid URL. Check AI settings.")
         if (!url.isHttps) {
             throw AiException("Use an https:// endpoint so your key is sent encrypted.")
         }
-        val model = settings.model.trim()
-        if (model.isEmpty()) throw AiException("Enter a model name in AI settings.")
+        val rawModel = settings.model.trim()
+        if (rawModel.isEmpty()) throw AiException("Enter or pick a model name in AI settings.")
+        // Gemini's model list uses a "models/" prefix. Its OpenAI-compatible chat
+        // endpoint expects the bare model name.
+        val model = if (url.host.equals("generativelanguage.googleapis.com", ignoreCase = true)) {
+            rawModel.removePrefix("models/")
+        } else {
+            rawModel
+        }
 
+        val payload = buildChatPayload(model, systemPrompt, userText, images)
+        applyProviderOptions(payload, url.host, model)
+        var fallbackUsed = false
+        var fieldRetries = 0
+        var httpRetries = 0
+        var networkTries = 0
+
+        while (true) {
+            val request = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $key")
+                .header("Content-Type", "application/json")
+                .header("Accept", "text/event-stream, application/json")
+                .header("User-Agent", USER_AGENT)
+                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+            val baseClient = if (fallbackUsed) fallbackClient else client
+            val httpClient = if (quick) quickClient(baseClient) else baseClient
+            try {
+                val result = streamOrRead(httpClient, request, onProgress)
+                return finalizeReply(result)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: HttpFailure) {
+                if (e.code == 400 && fieldRetries < 2) {
+                    // Some providers reject optional fields. Drop the field and
+                    // retry once so a provider quirk never blocks every call.
+                    if (payload.has("reasoning_effort") &&
+                        AiModelCatalog.looksLikeReasoningFieldError(e.body)
+                    ) {
+                        payload.remove("reasoning_effort")
+                        fieldRetries += 1
+                        continue
+                    }
+                    if (payload.has("max_tokens") && looksLikeUnsupportedField(e.body, "max_tokens")) {
+                        payload.remove("max_tokens")
+                        fieldRetries += 1
+                        continue
+                    }
+                    if (payload.has("stream") && looksLikeUnsupportedField(e.body, "stream")) {
+                        payload.remove("stream")
+                        fieldRetries += 1
+                        continue
+                    }
+                }
+                if ((e.code == 400 || e.code == 422) && images.isNotEmpty() &&
+                    AiModelCatalog.looksLikeImageRejected(e.body)
+                ) {
+                    throw AiException(
+                        "This model did not accept the page image. Pick a vision model in AI settings for page-image cleanup, or use the text-only fixes below.",
+                    )
+                }
+                if (e.code == 400 && AiModelCatalog.looksLikeContextTooLong(e.body)) {
+                    throw AiContextTooLongException(httpErrorMessage(e))
+                }
+                if (isRetryableHttp(e.code) && httpRetries < MAX_HTTP_RETRIES) {
+                    val wait = retryDelayMs(e, httpRetries)
+                    if (wait != null) {
+                        httpRetries += 1
+                        delay(wait)
+                        continue
+                    }
+                }
+                throw AiException(httpErrorMessage(e))
+            } catch (e: NetworkFailure) {
+                if (!e.retryable) throw AiException(e.userMessage)
+                networkTries += 1
+                if (!fallbackUsed) {
+                    fallbackUsed = true
+                    continue
+                }
+                if (networkTries <= 2) {
+                    delay(600L * networkTries)
+                    continue
+                }
+                throw AiException(e.userMessage)
+            }
+        }
+    }
+
+    private fun finalizeReply(result: ChatResult): String {
+        val text = result.text
+        when (result.finishReason?.lowercase()) {
+            "length", "max_tokens", "max_output_tokens" -> {
+                if (text.isNotBlank()) {
+                    throw AiTruncatedException("The AI reply stopped at the model's output limit before it finished.")
+                }
+                throw AiException("The AI used its whole reply limit before writing an answer. Pick a faster model or a model with a larger output limit.")
+            }
+            "content_filter" -> throw AiException("The AI provider blocked this reply with a content filter.")
+        }
+        if (text.isBlank()) throw AiException("The AI returned an empty answer. Try again.")
+        return text.trim()
+    }
+
+    private fun buildChatPayload(
+        model: String,
+        systemPrompt: String,
+        userText: String,
+        images: List<ByteArray>,
+    ): JsonObject {
         val userMessage = JsonObject().apply {
             addProperty("role", "user")
-            if (imageJpeg == null) {
+            if (images.isEmpty()) {
                 addProperty("content", userText)
             } else {
                 add(
@@ -200,26 +411,29 @@ class OpenAiCompatibleAiService(
                                 addProperty("text", userText)
                             },
                         )
-                        add(
-                            JsonObject().apply {
-                                addProperty("type", "image_url")
-                                add(
-                                    "image_url",
-                                    JsonObject().apply {
-                                        addProperty(
-                                            "url",
-                                            "data:image/jpeg;base64," + Base64.encodeToString(imageJpeg, Base64.NO_WRAP),
-                                        )
-                                    },
-                                )
-                            },
-                        )
+                        for (jpeg in images) {
+                            add(
+                                JsonObject().apply {
+                                    addProperty("type", "image_url")
+                                    add(
+                                        "image_url",
+                                        JsonObject().apply {
+                                            addProperty(
+                                                "url",
+                                                "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP),
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                        }
                     },
                 )
             }
         }
-        val payload = JsonObject().apply {
+        return JsonObject().apply {
             addProperty("model", model)
+            addProperty("stream", true)
             add(
                 "messages",
                 JsonArray().apply {
@@ -233,73 +447,45 @@ class OpenAiCompatibleAiService(
                 },
             )
         }
-        applyFastReasoning(payload, url.host, model)
-        val request = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $key")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("User-Agent", "PDFixer/1.0 (Android)")
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .build()
-
-        val reply = executeWithRetry(request, quick)
-        if (!reply.isSuccessful) {
-            throw AiException(httpErrorMessage(reply))
-        }
-        return extractContent(reply)
     }
 
     /**
-     * Sends the request once with the default client. On a fast transport
-     * failure, it retries once with a fresh HTTP/1.1 + TLS 1.2 connection.
-     * Timeouts and HTTP errors (like 401 or 429) are never retried: a long
-     * wait is usually a slow model, and a second copy only waits longer and
-     * may bill twice.
+     * Adds optional fields that make known providers faster. Every field added
+     * here is removed again and retried if a provider answers HTTP 400.
      */
-    private suspend fun executeWithRetry(request: Request, quick: Boolean = false): HttpReply {
-        val primary = if (quick) quickClient(client) else client
-        val fallback = if (quick) quickClient(fallbackClient) else fallbackClient
-        return try {
-            executeOnce(primary, request)
-        } catch (first: NetworkFailure) {
-            if (!first.retryable) throw AiException(first.userMessage)
-            try {
-                executeOnce(fallback, request)
-            } catch (second: NetworkFailure) {
-                throw AiException(
-                    "${first.userMessage} Basic retry also failed: ${second.userMessage}",
-                )
+    private fun applyProviderOptions(payload: JsonObject, host: String, model: String) {
+        val name = model.lowercase().removePrefix("models/")
+        when {
+            host.equals("generativelanguage.googleapis.com", ignoreCase = true) -> {
+                // Gemini maps reasoning_effort to thinking budget. Flash 2.5 can
+                // turn thinking off; Pro and 3+ use the lowest thinking level.
+                when {
+                    name.startsWith("gemini-2.5-flash") -> payload.addProperty("reasoning_effort", "none")
+                    name.startsWith("gemini-2.5-pro") || name.startsWith("gemini-3") || name.startsWith("gemini-4") ->
+                        payload.addProperty("reasoning_effort", "low")
+                }
+            }
+            host.equals("api.openai.com", ignoreCase = true) -> {
+                if (name.startsWith("gpt-5") || name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4")) {
+                    payload.addProperty("reasoning_effort", "low")
+                }
+            }
+            host.equals("api.anthropic.com", ignoreCase = true) -> {
+                // The Anthropic compatibility layer requires max_tokens. Claude 4
+                // and 5 models accept up to 64K output tokens.
+                payload.addProperty("max_tokens", minOf(AiModelCatalog.estimateMaxOutputTokens(model), 64_000))
             }
         }
     }
 
-    /** Keeps the short connection check fast when the endpoint cannot answer. */
+    /** Quick connection check timeout is shorter than a normal AI request. */
     private fun quickClient(base: OkHttpClient): OkHttpClient = base.newBuilder()
         .readTimeout(QUICK_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .writeTimeout(QUICK_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .callTimeout(QUICK_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
-    /**
-     * Turns off or lowers "thinking" for Google Gemini models that spend a long
-     * time reasoning by default. Other endpoints get the request unchanged,
-     * because an unknown field can be rejected with HTTP 400.
-     */
-    private fun applyFastReasoning(payload: JsonObject, host: String, model: String) {
-        if (!host.equals("generativelanguage.googleapis.com", ignoreCase = true)) return
-        val name = model.lowercase().removePrefix("models/")
-        when {
-            name.startsWith("gemini-2.5-flash") ->
-                payload.addProperty("reasoning_effort", "none")
-            name.startsWith("gemini-2.5-pro") ||
-                name.startsWith("gemini-3") ||
-                name.startsWith("gemini-4") ->
-                payload.addProperty("reasoning_effort", "low")
-        }
-    }
-
-    private suspend fun executeOnce(httpClient: OkHttpClient, request: Request): HttpReply =
+    private suspend fun executeSimple(httpClient: OkHttpClient, request: Request): SimpleReply =
         suspendCancellableCoroutine { continuation ->
             val call = httpClient.newCall(request)
             continuation.invokeOnCancellation { call.cancel() }
@@ -307,13 +493,9 @@ class OpenAiCompatibleAiService(
                 override fun onFailure(call: Call, e: IOException) {
                     if (!continuation.isActive) return
                     if (call.isCanceled()) {
-                        continuation.resumeWithException(
-                            NetworkFailure("The AI request was cancelled.", retryable = false),
-                        )
+                        continuation.resumeWithException(CancellationException("The AI request was cancelled."))
                     } else {
-                        continuation.resumeWithException(
-                            NetworkFailure(networkErrorMessage(e), retryable = shouldRetry(e)),
-                        )
+                        continuation.resumeWithException(NetworkFailure(networkErrorMessage(e), shouldRetry(e)))
                     }
                 }
 
@@ -326,6 +508,7 @@ class OpenAiCompatibleAiService(
                                 continuation.resumeWithException(
                                     NetworkFailure(
                                         "The AI reply was interrupted before it finished. Details: ${ioDetail(e)}",
+                                        retryable = shouldRetry(e) && !call.isCanceled(),
                                     ),
                                 )
                             }
@@ -333,10 +516,10 @@ class OpenAiCompatibleAiService(
                         }
                         if (!continuation.isActive) return
                         continuation.resume(
-                            HttpReply(
+                            SimpleReply(
                                 code = result.code,
                                 body = body,
-                                contentType = result.header("Content-Type"),
+                                retryAfter = result.header("Retry-After"),
                             ),
                         )
                     }
@@ -344,14 +527,300 @@ class OpenAiCompatibleAiService(
             })
         }
 
+    /**
+     * Sends the streaming chat request. Reads server-sent events on the OkHttp
+     * callback thread and resumes once the stream is complete. Cancelling the
+     * coroutine cancels the HTTP call.
+     */
+    private suspend fun streamOrRead(
+        httpClient: OkHttpClient,
+        request: Request,
+        onProgress: (Int) -> Unit,
+    ): ChatResult = suspendCancellableCoroutine { continuation ->
+        val call = httpClient.newCall(request)
+        continuation.invokeOnCancellation { call.cancel() }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (!continuation.isActive) return
+                if (call.isCanceled()) {
+                    continuation.resumeWithException(CancellationException("The AI request was cancelled."))
+                } else {
+                    continuation.resumeWithException(NetworkFailure(networkErrorMessage(e), shouldRetry(e)))
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    response.use { result ->
+                        if (!result.isSuccessful) {
+                            val body = runCatching { result.body?.string().orEmpty() }.getOrDefault("")
+                            if (continuation.isActive) {
+                                continuation.resumeWithException(
+                                    HttpFailure(result.code, body, parseRetryAfter(result.header("Retry-After"))),
+                                )
+                            }
+                            return
+                        }
+                        val contentType = result.header("Content-Type").orEmpty().lowercase()
+                        val parsed = if (contentType.contains("event-stream") || contentType.contains("stream")) {
+                            readEventStream(result, onProgress) { continuation.isActive }
+                        } else {
+                            val body = result.body?.string().orEmpty()
+                            if (!continuation.isActive) return
+                            if (body.trimStart().startsWith("data:")) {
+                                parseEventPlayback(body, onProgress)
+                            } else {
+                                parseJsonReply(body, onProgress)
+                            }
+                        }
+                        if (continuation.isActive) continuation.resume(parsed)
+                    }
+                } catch (e: NetworkFailure) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                } catch (e: AiException) {
+                    if (continuation.isActive) continuation.resumeWithException(e)
+                } catch (e: IOException) {
+                    if (continuation.isActive) {
+                        val cancelled = call.isCanceled()
+                        val message = if (cancelled) {
+                            "The AI request was cancelled."
+                        } else {
+                            "The connection closed before the reply finished. Details: ${ioDetail(e)}"
+                        }
+                        continuation.resumeWithException(
+                            NetworkFailure(message, retryable = !cancelled && shouldRetry(e)),
+                        )
+                    }
+                } catch (e: Exception) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            AiException("The AI reply could not be read. Details: ${ioDetail(e)}"),
+                        )
+                    }
+                }
+            }
+        })
+    }
+
+    private fun readEventStream(
+        response: Response,
+        onProgress: (Int) -> Unit,
+        isActive: () -> Boolean,
+    ): ChatResult {
+        val source = response.body?.source() ?: throw AiException("The AI service returned no reply body.")
+        val text = StringBuilder()
+        var finishReason: String? = null
+        var sawDone = false
+        var errorMessage: String? = null
+        val data = StringBuilder()
+        var lastReportedChars = 0
+        var lastReportAt = 0L
+
+        fun report(force: Boolean = false) {
+            val chars = text.length
+            val now = System.currentTimeMillis()
+            if (chars == 0) return
+            if (!force && chars - lastReportedChars < 200 && now - lastReportAt < 600) return
+            if (!force && chars == lastReportedChars) return
+            lastReportedChars = chars
+            lastReportAt = now
+            onProgress(chars)
+        }
+
+        fun handlePayload(payload: String) {
+            val clean = payload.trim()
+            if (clean.isEmpty()) return
+            if (clean == "[DONE]") {
+                sawDone = true
+                return
+            }
+            val parsed = runCatching { JsonParser.parseString(clean) }.getOrNull() ?: return
+            val obj = parsed as? JsonObject ?: return
+            extractErrorText(obj)?.let { message ->
+                errorMessage = message
+                return
+            }
+            val choices = obj.get("choices") as? JsonArray
+            if (choices != null && choices.size() > 0) {
+                val choice = choices[0] as? JsonObject ?: return
+                val delta = (choice.get("delta") as? JsonObject) ?: (choice.get("message") as? JsonObject)
+                val piece = extractTextContent(delta?.get("content"))
+                if (piece.isNotEmpty()) text.append(piece)
+                val finish = choice.get("finish_reason")
+                if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) {
+                    val value = finish.asString
+                    if (value.isNotBlank()) finishReason = value
+                }
+            }
+            report()
+        }
+
+        while (isActive()) {
+            val line = source.readUtf8Line() ?: break
+            when {
+                line.startsWith("data:") -> {
+                    val piece = line.removePrefix("data:").trimStart()
+                    if (data.isNotEmpty()) data.append('\n')
+                    data.append(piece)
+                    val candidate = data.toString().trim()
+                    if (candidate == "[DONE]" ||
+                        (candidate.startsWith("{") && candidate.endsWith("}") && candidate.length > 2)
+                    ) {
+                        handlePayload(candidate)
+                        data.setLength(0)
+                    }
+                }
+                line.isEmpty() -> {
+                    if (data.isNotEmpty()) {
+                        handlePayload(data.toString())
+                        data.setLength(0)
+                    }
+                }
+                line.startsWith(":") -> Unit // keep-alive comment
+                else -> Unit
+            }
+            if (sawDone || errorMessage != null) break
+        }
+        if (data.isNotEmpty() && !sawDone && errorMessage == null) {
+            handlePayload(data.toString())
+        }
+        errorMessage?.let { throw AiException(it) }
+        if (isActive()) {
+            report(force = true)
+            if (text.isEmpty() && finishReason == null && !sawDone) {
+                throw NetworkFailure("The AI reply ended before any text arrived.", retryable = true)
+            }
+            if (!sawDone && finishReason == null) {
+                throw NetworkFailure("The connection closed before the AI reply finished.", retryable = true)
+            }
+        }
+        return ChatResult(text.toString(), finishReason)
+    }
+
+    /** Some proxies buffer an event stream and send it as one text body. */
+    private fun parseEventPlayback(body: String, onProgress: (Int) -> Unit): ChatResult {
+        val text = StringBuilder()
+        var finishReason: String? = null
+        var errorMessage: String? = null
+        for (rawLine in body.split("\n")) {
+            val line = rawLine.trim()
+            if (!line.startsWith("data:")) continue
+            val payload = line.removePrefix("data:").trim()
+            if (payload.isEmpty() || payload == "[DONE]") continue
+            val obj = runCatching { JsonParser.parseString(payload) }.getOrNull() as? JsonObject ?: continue
+            val streamError = extractErrorText(obj)
+            if (streamError != null) {
+                errorMessage = streamError
+                continue
+            }
+            val choices = obj.get("choices") as? JsonArray ?: continue
+            if (choices.size() == 0) continue
+            val choice = choices[0] as? JsonObject ?: continue
+            val delta = (choice.get("delta") as? JsonObject) ?: (choice.get("message") as? JsonObject)
+            text.append(extractTextContent(delta?.get("content")))
+            val finish = choice.get("finish_reason")
+            if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) {
+                val value = finish.asString
+                if (value.isNotBlank()) finishReason = value
+            }
+        }
+        errorMessage?.let { throw AiException(it) }
+        if (text.isNotEmpty()) onProgress(text.length)
+        return ChatResult(text.toString(), finishReason)
+    }
+
+    private fun parseJsonReply(body: String, onProgress: (Int) -> Unit): ChatResult {
+        val root = runCatching { JsonParser.parseString(body) }.getOrNull()
+            ?: throw AiException("The AI service returned an unexpected response. The reply was not valid JSON.")
+        val obj = root as? JsonObject
+            ?: throw AiException("The AI service returned an unexpected response.")
+        extractErrorText(obj)?.let { error ->
+            if ((obj.get("choices") as? JsonArray) == null) throw AiException(error)
+        }
+        val choices = obj.get("choices") as? JsonArray
+        val first = choices?.firstOrNull() as? JsonObject
+            ?: throw AiException("The AI service returned no answer. Check the model name in AI settings.")
+        val message = first.get("message") as? JsonObject
+        val content = extractTextContent(message?.get("content"))
+        val finish = first.get("finish_reason")
+        val finishReason = if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) finish.asString else null
+        if (content.isNotEmpty()) onProgress(content.length)
+        return ChatResult(content, finishReason)
+    }
+
+    private fun extractTextContent(content: JsonElement?): String {
+        if (content == null || content.isJsonNull) return ""
+        return when {
+            content.isJsonPrimitive -> if (content.asJsonPrimitive.isString) content.asString else ""
+            content.isJsonArray -> buildString {
+                for (part in content.asJsonArray) {
+                    if (part.isJsonObject) {
+                        val text = part.asJsonObject.get("text")
+                        if (text != null && text.isJsonPrimitive && text.asJsonPrimitive.isString) {
+                            append(text.asString)
+                        }
+                    } else if (part.isJsonPrimitive && part.asJsonPrimitive.isString) {
+                        append(part.asString)
+                    }
+                }
+            }
+            else -> ""
+        }
+    }
+
+    private fun extractErrorText(obj: JsonObject): String? {
+        val error = obj.get("error") ?: return null
+        if (error.isJsonNull) return null
+        val raw = when {
+            error.isJsonObject -> {
+                val message = error.asJsonObject.get("message")
+                if (message != null && message.isJsonPrimitive) message.asString else null
+            }
+            error.isJsonPrimitive -> error.asString
+            else -> null
+        } ?: return "The AI service returned an error."
+        val clean = raw.replace(Regex("\\s+"), " ").trim().take(240)
+        return clean.ifEmpty { "The AI service returned an error." }
+    }
+
+    private fun looksLikeUnsupportedField(body: String, field: String): Boolean {
+        val lower = body.lowercase()
+        if (!lower.contains(field.lowercase())) return false
+        return lower.contains("unsupported") || lower.contains("unknown") ||
+            lower.contains("unrecognized") || lower.contains("not supported") ||
+            lower.contains("extra") || lower.contains("not permitted") ||
+            lower.contains("invalid") || lower.contains("required")
+    }
+
     /** A timeout or a bad host name will not fix itself on an immediate retry. */
-    private fun shouldRetry(e: IOException): Boolean =
-        e !is SocketTimeoutException && e !is UnknownHostException
+    private fun shouldRetry(e: IOException): Boolean {
+        if (e is SocketTimeoutException || e is UnknownHostException) return false
+        if (e is InterruptedIOException && e !is SocketTimeoutException) return false
+        return true
+    }
+
+    private fun isRetryableHttp(code: Int): Boolean =
+        code == 408 || code == 409 || code == 425 || code == 429 || code in 500..599
+
+    private fun parseRetryAfter(header: String?): Long? {
+        val seconds = header?.trim()?.toLongOrNull() ?: return null
+        return seconds.takeIf { it in 0..120 }
+    }
+
+    /** Returns null when the server asks for a wait that is too long to sit through. */
+    private fun retryDelayMs(failure: HttpFailure, attempt: Int): Long? {
+        val serverWait = failure.retryAfterSeconds?.let { it * 1000L }
+        if (serverWait != null && serverWait > MAX_RETRY_WAIT_MS) return null
+        return serverWait ?: when (attempt) {
+            0 -> 1_200L
+            else -> 3_500L
+        }
+    }
 
     private fun networkErrorMessage(e: IOException): String {
         val base = when (e) {
             is SocketTimeoutException ->
-                "The AI model did not answer in time. A slow thinking model, a big page, or a weak connection can cause this. Try again, pick fewer pages, or use a faster model."
+                "The AI model did not answer in time. A slow thinking model, a big page, or a weak connection can cause this. Try again or pick a faster model."
             is UnknownHostException ->
                 "Could not find the AI server. Check your internet connection and DNS or VPN settings."
             is SSLException ->
@@ -380,16 +849,20 @@ class OpenAiCompatibleAiService(
         return parts.joinToString(" -> ").take(280)
     }
 
-    private fun httpErrorMessage(reply: HttpReply): String {
-        val code = reply.code
+    private fun httpErrorMessage(failure: HttpFailure): String {
+        val code = failure.code
         val base = when (code) {
-            401, 403 -> "The AI service rejected the key ($code). Check the key in AI settings."
-            404 -> "The AI endpoint or model was not found (404). Check AI settings."
-            429 -> "The AI service is busy or your quota is used up (429). Try again later."
-            in 500..599 -> "The AI service had a problem ($code). Try again later."
+            400 -> "The AI service rejected the request (400). Check the model name in AI settings."
+            401 -> "The AI service rejected the key (401). Check the API key in AI settings."
+            403 -> "The AI service refused this key or model (403). Check AI settings and model access."
+            404 -> "The AI endpoint or model was not found (404). Check the endpoint and load the model list."
+            in 300..399 -> "The AI endpoint redirected ($code). Use the final endpoint URL from your provider."
+            413 -> "The request is too large for this provider (413). Try fewer pages or a smaller image."
+            429 -> "The AI service is busy or your quota is used up (429). Try again in a moment."
+            in 500..599 -> "The AI service had a problem ($code). Try again in a moment."
             else -> "The AI service refused the request ($code)."
         }
-        val detail = parseErrorDetail(reply.body) ?: bodySnippet(reply.body).ifEmpty { null }
+        val detail = parseErrorDetail(failure.body) ?: bodySnippet(failure.body).ifEmpty { null }
         return if (detail.isNullOrEmpty()) base else "$base $detail"
     }
 
@@ -407,7 +880,7 @@ class OpenAiCompatibleAiService(
             error.isJsonPrimitive -> error.asString
             else -> null
         }
-    }.getOrNull()?.replace(Regex("\\s+"), " ")?.trim()?.take(200)?.ifEmpty { null }
+    }.getOrNull()?.replace(Regex("\\s+"), " ")?.trim()?.take(220)?.ifEmpty { null }
 
     private fun bodySnippet(body: String): String = body
         .replace(Regex("[\\u0000-\\u001F\\u007F]+"), " ")
@@ -415,55 +888,13 @@ class OpenAiCompatibleAiService(
         .trim()
         .take(160)
 
-    private fun unexpectedResponse(reply: HttpReply, lead: String): String {
-        val meta = buildString {
-            append("HTTP ").append(reply.code)
-            reply.contentType?.takeIf { it.isNotBlank() }?.let {
-                append(", ").append(it.substringBefore(';').trim().take(60))
-            }
-        }
-        val snippet = bodySnippet(reply.body)
-        return buildString {
-            append(lead)
-            append(" (").append(meta).append(")")
-            if (snippet.isNotEmpty()) append(" Reply starts with: ").append(snippet)
-        }
-    }
-
-    private fun extractContent(reply: HttpReply): String {
-        val root = try {
-            JsonParser.parseString(reply.body).asJsonObject
-        } catch (e: Exception) {
-            throw AiException(unexpectedResponse(reply, "The AI service returned an unexpected response."))
-        }
-        val choices = root.getAsJsonArray("choices")
-        val first = choices?.firstOrNull()?.takeIf { it.isJsonObject }?.asJsonObject
-            ?: throw AiException(
-                unexpectedResponse(reply, "The AI service returned no answer. Check the model name in AI settings."),
-            )
-        val message = first.getAsJsonObject("message")
-            ?: throw AiException(unexpectedResponse(reply, "The AI service returned an unexpected response."))
-        val content = message.get("content")
-            ?: throw AiException("The AI service returned an empty answer. Try again.")
-        return when {
-            content.isJsonPrimitive -> content.asString
-            content.isJsonArray -> buildString {
-                for (part in content.asJsonArray) {
-                    if (part.isJsonObject) {
-                        append(part.asJsonObject.get("text")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty())
-                    } else if (part.isJsonPrimitive) {
-                        append(part.asString)
-                    }
-                }
-            }
-            else -> throw AiException("The AI service returned an unexpected answer format.")
-        }
-    }
-
     companion object {
-        private const val MAX_SAMPLE_CHARS = 6000
-        private const val MAX_PAGE_CHARS = 12000
+        private const val MAX_SAMPLE_CHARS = 8_000
+        private const val MAX_PAGE_CHARS = 30_000
         private const val MAX_DESCRIBE_INSTRUCTION_CHARS = 2000
+        private const val MAX_HTTP_RETRIES = 2
+        private const val MAX_RETRY_WAIT_MS = 8_000L
+        private const val USER_AGENT = "PDFixer/1.1 (Android)"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private val RULE_SYSTEM_PROMPT = """
@@ -481,14 +912,16 @@ class OpenAiCompatibleAiService(
         private val CLEAN_SYSTEM_PROMPT = """
             You clean OCR text from one PDF page. Reply with ONLY the cleaned page text, without markdown fences, notes, or explanations.
             Fix broken words, line-break hyphens, extra spaces, ligatures, punctuation, and obvious OCR mistakes.
+            When a page image is attached, read it to correct words, names, numbers, and addresses that the OCR misread. Use it only for this same page.
             Keep the original language, meaning, and paragraph breaks. Do not summarize, translate, add facts, or answer questions in the text.
-            If an attached page image is available, use it only to read unclear words from the same page.
+            Return every line of the page, including lines that needed no change.
         """.trimIndent()
 
         private val FIX_TEXT_SYSTEM_PROMPT = """
             You fix OCR text from PDF pages. Follow the user's instruction exactly.
-            Keep the original language, meaning, and line order. Do not summarize, translate, add commentary, or answer questions.
-            Keep lines that look like === PAGE 2 === unchanged, because they mark page breaks.
+            Return the COMPLETE text, every line in order, including lines that needed no change. Never summarize, shorten, translate, add commentary, or answer questions.
+            Keep the original language and meaning.
+            Keep lines that look like === PAGE 2 === exactly unchanged, because they mark page breaks.
             Reply with ONLY the fixed text. Do not use markdown fences or add notes.
         """.trimIndent()
 
@@ -509,8 +942,8 @@ class OpenAiCompatibleAiService(
         private const val QUICK_WRITE_TIMEOUT_SECONDS = 45L
         private const val QUICK_CALL_TIMEOUT_SECONDS = 60L
 
-        // No overall call timeout: a reasoning model can take minutes before it
-        // sends the first byte. The read timeout still stops a dead connection.
+        // No overall call timeout for normal requests: with streaming, the read
+        // timeout only fires when no bytes arrive for 300 seconds.
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(20, TimeUnit.SECONDS)
             .readTimeout(REQUEST_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -534,13 +967,22 @@ class OpenAiCompatibleAiService(
             .build()
     }
 
-    private data class HttpReply(
+    private data class SimpleReply(
         val code: Int,
         val body: String,
-        val contentType: String?,
-    ) {
-        val isSuccessful: Boolean get() = code in 200..299
-    }
+        val retryAfter: String?,
+    )
+
+    private data class ChatResult(
+        val text: String,
+        val finishReason: String?,
+    )
+
+    private class HttpFailure(
+        val code: Int,
+        val body: String,
+        val retryAfterSeconds: Long? = null,
+    ) : Exception()
 
     private class NetworkFailure(
         val userMessage: String,

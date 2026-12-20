@@ -28,9 +28,11 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
 1. **Flatten** — Import any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200–300 DPI. The original text layer is discarded, so broken text can never leak into the new file.
 2. **Read text** — On-device ML Kit text recognition runs page by page. Each line is stored with its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. To swap OCR engines, implement [`OcrEngine`](app/src/main/java/com/pdfixer/app/ocr/OcrEngine.kt) with Tesseract and return the same `OcrLine` data. The rest of the app does not change.
 3. **Clean** — Edit pages with:
+   - **AI Cleanup (optional BYOK)**: one-tap presets described below.
    - One-tap fixes for every page: **Fix Extra Spaces**, **Fix Line-Break Hyphens**, **Fix Encoding/Ligatures**, plus **Spellcheck highlights**, **Undo**, and **Redo**.
    - A selection menu: select text in any line, then **Replace on page**, **Replace in document**, or **Save as personal fix rule**.
    - **Find & Replace** with Match case, Whole word, live match counts, and an optional collapsed regex switch.
+   - **AI Cleanup (optional BYOK)**: one-tap presets. Page-image presets (clean OCR text, fix OCR misreads, fix names and numbers) send each page image plus its OCR text. Text presets (remove headers/footers/page numbers, join line numbers, fix spelling and punctuation, join hyphenated words, tidy spacing) send only the document text in one request sized to the selected model. A custom instruction box is also available. Every card states what it sends.
    - **Plain-English rule box**: common phrases map offline to fixed, reviewed Kotlin regex recipes. Unknown phrases get examples instead of an invented rule. Optional BYOK AI can turn harder instructions into rules or clean a hard page.
    - **Describe photo pages (optional AI)**: pick pages that are photos or diagrams, including pages with no OCR text. PDFixer sends the selected page images to a vision-capable provider, asks for a detailed description, and shows it in the Before/After preview. On apply, the description becomes editable text and exports as invisible searchable text over the unchanged page image. This helps text-only AI models and search tools understand mixed documents.
    - **Before/After preview**: every offline rule, saved rule, and AI suggestion opens a line-by-line diff. Nothing is applied until the user taps **Apply changes**. AI rules can also be saved to the personal library.
@@ -69,8 +71,10 @@ AI is optional and off by default. Offline phrases and one-tap fixes never send 
 - The endpoint must be `https://`. Redirects are disabled so the `Authorization` header cannot be forwarded to another host.
 - The API key is encrypted with AES-256-GCM using a key held in **Android Keystore**. Only the IV and ciphertext are stored in SharedPreferences. The key is never put in Compose UI state, drafts, logs, or rule packs. Encrypted key storage is excluded from Android backup.
 - The network client has no logging interceptor and errors never include the key.
-- Requests go directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for OpenAI and OpenRouter). PDFixer has no server.
-- For "AI clean this page" and "Describe photo pages", page text and a downscaled JPEG of the selected page image are sent to that provider. "Fix with AI" currently sends only the editable document text. For rule requests, a text sample of up to three pages is sent. Users should only use a provider they trust with that content.
+- Requests stream directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for 11 providers and support for any custom endpoint). PDFixer has no server. Streaming shows live progress, and transient HTTP errors (429/5xx) and network failures retry with backoff.
+- AI settings can load the provider's live model list and search it. Model limits from the list (context window, output limit, image support) are used to size requests, so a normal document is sent in one request when the model supports it. If a provider reports the input is too long or the reply was cut off, only that part is split and retried.
+- Page-image cleanup presets and "Describe photo pages" send the selected page images and, for OCR cleanup, the page text to that provider. Text presets and the custom instruction send only the document text. Each card in the AI Cleanup dialog states what it sends. For rule requests, a text sample of up to three pages is sent. Users should only use a provider they trust with that content.
+- All dialogs draw inside the main app window with the window's safe insets, and the review preview scrolls its content and its Cancel / Apply buttons, so no button hides behind the navigation bar.
 - AI output is untrusted: rule patterns are length-limited, compiled, and rejected if invalid. Every result needs the user's approval in the Before/After preview.
 
 ## Tests
@@ -86,6 +90,7 @@ The JVM tests cover:
 - **Rule pack import/export** — `SedPackTest`: flags, escaping, alternate delimiters, backreferences, malformed lines, and round trips.
 - **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback layout.
 - **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and overlay fallback text.
+- **AI model catalog** — `AiModelCatalogTest`: endpoint and model-list URLs, model list parsing (OpenAI, OpenRouter, Groq, Gemini, plain arrays), context and output estimates, chunk sizing, vision detection, and provider error detection.
 - Plus `SearchablePdfWriterTest` (PDF objects, xref offsets, invisible text, encodings, txt/md export, previews), `FindReplaceEngineTest`, `AiRuleParserTest`, and `TextDiffTest`.
 
 ## Project layout

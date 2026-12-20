@@ -9,7 +9,7 @@ import kotlin.math.roundToInt
 
 /** Makes a smaller JPEG of a flattened page for optional vision AI requests. */
 object AiImageEncoder {
-    fun encodeForAi(imagePath: String, maxDimension: Int = 1600, quality: Int = 82): ByteArray? {
+    fun encodeForAi(imagePath: String, maxDimension: Int = 2048, quality: Int = 85): ByteArray? {
         return runCatching {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(imagePath, bounds)
@@ -17,8 +17,13 @@ object AiImageEncoder {
             val originalHeight = bounds.outHeight
             if (originalWidth <= 0 || originalHeight <= 0) return null
 
+            // Keep enough pixels for small print to stay readable, then scale
+            // down smoothly to maxDimension. A power-of-two sample size that
+            // halves a 250 DPI page leaves ~1375 px, which is too soft for a
+            // vision model to check names and numbers.
+            val longSide = max(originalWidth, originalHeight)
             var sample = 1
-            while (max(originalWidth, originalHeight) / sample > maxDimension) {
+            while (longSide / (sample * 2) >= maxDimension) {
                 sample *= 2
             }
             val options = BitmapFactory.Options().apply { inSampleSize = sample }

@@ -7,7 +7,13 @@ import com.pdfixer.app.domain.model.RuleSource
 import com.pdfixer.app.engine.CleanupEngine
 import java.util.regex.PatternSyntaxException
 
-class AiException(message: String) : Exception(message)
+open class AiException(message: String) : Exception(message)
+
+/** The reply stopped at the model's output token limit before it finished. */
+class AiTruncatedException(message: String) : AiException(message)
+
+/** The provider rejected the request because the input is longer than the model's context window. */
+class AiContextTooLongException(message: String) : AiException(message)
 
 /**
  * Validates and converts AI replies into deterministic recipes or cleaned lines.

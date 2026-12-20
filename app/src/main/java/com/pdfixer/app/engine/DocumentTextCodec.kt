@@ -150,6 +150,70 @@ object DocumentTextCodec {
         return chunks
     }
 
+    /**
+     * Splits an AI request chunk in two at a line boundary when the provider
+     * reports that the text was too long or the reply was cut off. The split
+     * prefers to start the second part on a page marker so pages stay whole.
+     * Returns null when the text is already too small to split usefully.
+     */
+    fun splitForRetry(text: String, minChars: Int = 2000): Pair<String, String>? {
+        val normalized = normalizeNewlines(text)
+        if (normalized.length < minChars * 2) return null
+        val lines = normalized.split("\n")
+        if (lines.size < 2) {
+            val middle = normalized.length / 2
+            val first = normalized.substring(0, middle)
+            val second = normalized.substring(middle)
+            return if (first.isBlank() || second.isBlank()) null else first to second
+        }
+        val target = normalized.length / 2
+        var bestMarkerIndex = -1
+        var bestMarkerDistance = Int.MAX_VALUE
+        var offset = 0
+        for ((position, line) in lines.withIndex()) {
+            if (position > 0 && isPageMarker(line)) {
+                val distance = kotlin.math.abs(offset - target)
+                if (distance < bestMarkerDistance) {
+                    bestMarkerDistance = distance
+                    bestMarkerIndex = position
+                }
+            }
+            offset += line.length + 1
+        }
+        val splitIndex = if (bestMarkerIndex > 0) {
+            bestMarkerIndex
+        } else {
+            var running = 0
+            var index = 1
+            for (position in 0 until lines.size - 1) {
+                running += lines[position].length + 1
+                index = position + 1
+                if (running >= target) break
+            }
+            index
+        }
+        val first = lines.subList(0, splitIndex).joinToString("\n")
+        val second = lines.subList(splitIndex, lines.size).joinToString("\n")
+        if (first.isBlank() || second.isBlank()) return null
+        return first to second
+    }
+
+    /**
+     * True when [after] still has the same page marker lines, in the same order,
+     * as [before]. Whole-document AI fixes must never add, drop, or reorder pages.
+     */
+    fun keepsPageMarkers(before: String, after: String): Boolean {
+        val expected = markersOf(before)
+        val actual = markersOf(after)
+        return expected == actual
+    }
+
+    private fun markersOf(text: String): List<String> = normalizeNewlines(text)
+        .split("\n")
+        .map { it.trim() }
+        .filter { isPageMarker(it) }
+        .map { it.replace(Regex("\\s+"), " ").uppercase() }
+
     private fun normalizeNewlines(text: String): String =
         text.replace("\r\n", "\n").replace('\r', '\n')
 }

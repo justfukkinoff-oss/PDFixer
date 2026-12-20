@@ -80,4 +80,35 @@ class DocumentTextCodecTest {
         assertTrue(chunks.all { it.length <= 120 })
         assertEquals(text, chunks.joinToString("\n"))
     }
+
+    @Test
+    fun largeTextFitsInOneChunkForBigContextModels() {
+        val text = (1..2000).joinToString("\n") { "Line $it with enough words to make a realistic OCR line." }
+        val chunks = DocumentTextCodec.splitIntoAiChunks(text, maxChars = 200_000)
+        assertEquals(1, chunks.size)
+        assertEquals(text, chunks.single())
+    }
+
+    @Test
+    fun splitForRetryPrefersPageBoundariesAndKeepsAllText() {
+        val page1 = (1..30).joinToString("\n") { "Page one line $it with some words" }
+        val page2 = (1..30).joinToString("\n") { "Page two line $it with some words" }
+        val text = page1 + "\n" + DocumentTextCodec.marker(2) + "\n" + page2
+
+        val halves = DocumentTextCodec.splitForRetry(text, minChars = 50)
+        assertTrue(halves != null)
+        assertEquals(text, halves!!.first + "\n" + halves.second)
+        assertTrue(halves.second.startsWith(DocumentTextCodec.marker(2)))
+        assertTrue(DocumentTextCodec.keepsPageMarkers(text, halves.first + "\n" + halves.second))
+        assertEquals(null, DocumentTextCodec.splitForRetry("too short", minChars = 50))
+    }
+
+    @Test
+    fun keepsPageMarkersRejectsDroppedOrAddedMarkers() {
+        val before = "one\n=== PAGE 2 ===\ntwo\n=== PAGE 3 ===\nthree"
+        assertTrue(DocumentTextCodec.keepsPageMarkers(before, "ONE\n=== page 2 ===\nTWO\n=== PAGE 3 ===\nTHREE"))
+        assertFalse(DocumentTextCodec.keepsPageMarkers(before, "one\ntwo\n=== PAGE 3 ===\nthree"))
+        assertFalse(DocumentTextCodec.keepsPageMarkers(before, "one\n=== PAGE 2 ===\ntwo\n=== PAGE 3 ===\nthree\n=== PAGE 4 ==="))
+        assertTrue(DocumentTextCodec.keepsPageMarkers("single page", "single fixed page"))
+    }
 }

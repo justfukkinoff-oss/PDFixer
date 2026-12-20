@@ -136,6 +136,8 @@ data class PendingPreview(
     val saveCandidate: RuleRecipe? = null,
     val cleanedDocumentText: String = "",
     val photoDescriptions: Map<Int, String> = emptyMap(),
+    /** Multi-page AI page cleanup: page index to cleaned lines. */
+    val pageCleanups: Map<Int, List<String>> = emptyMap(),
 )
 
 enum class ExportFormat(val label: String, val mimeType: String, val extension: String) {
@@ -205,6 +207,19 @@ data class AiProviderPreset(
     val name: String,
     val endpoint: String,
     val model: String,
+)
+
+/**
+ * One model returned by a provider's /models endpoint. Optional details come
+ * from the provider when it reports them (OpenRouter, Groq, DeepSeek, and
+ * others include them). They let PDFixer size AI requests to the model.
+ */
+data class AiModelInfo(
+    val id: String,
+    val name: String = "",
+    val contextTokens: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val supportsImage: Boolean? = null,
 )
 
 /** Saved to disk for draft recovery. */
