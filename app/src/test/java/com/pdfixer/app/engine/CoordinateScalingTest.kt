@@ -136,10 +136,11 @@ class CoordinateScalingTest {
     }
 
     @Test
-    fun overlayFallsBackWhenLayoutFlagIsSetOrLinesAreInvalid() {
+    fun overlayFallsBackOnlyWhenLineBoxesAreInvalid() {
         val baseLine = OcrLine("l0", "one", NormalizedBox(0.1f, 0.1f, 0.9f, 0.14f))
         val flagged = PdfPage(1, "/tmp/p.jpg", 1000, 1400, 612f, 792f, listOf(baseLine), layoutFallback = true)
-        assertTrue(OverlayLayout.plan(flagged).usedFallback)
+        // Auto-placed boxes are real boxes, so the layout flag alone no longer forces fallback.
+        assertFalse(OverlayLayout.plan(flagged).usedFallback)
 
         val newlineInLine = flagged.copy(layoutFallback = false, lines = listOf(baseLine.copy(text = "one\ntwo")))
         assertTrue(OverlayLayout.plan(newlineInLine).usedFallback)

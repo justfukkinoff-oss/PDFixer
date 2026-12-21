@@ -1,9 +1,6 @@
 package com.pdfixer.app.engine
 
-import com.pdfixer.app.domain.model.NormalizedBox
-import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
-import java.util.UUID
 
 /**
  * Converts all pages of a document to one editable plain text block and back.
@@ -11,8 +8,12 @@ import java.util.UUID
  * Page breaks are visible marker lines such as `=== PAGE 2 ===`. This lets the
  * user edit the whole document in one text box instead of one line or one page
  * at a time. When the edited text has the same number of lines on a page, the
- * OCR boxes stay in place. When a page line count changes, that page falls back
- * to a clean single-column text layer for export.
+ * OCR boxes stay in place. When a page line count changes, that page gets
+ * auto-placed boxes (see [LineLayout]) that the user can adjust in the preview.
+ *
+ * The section helpers at the bottom let AI fixes stream corrected text page by
+ * page into the editor, so a stopped or failed call keeps everything that was
+ * already corrected.
  *
  * Pure Kotlin, so the codec is unit tested on the JVM.
  */
@@ -37,21 +38,6 @@ object DocumentTextCodec {
 
     fun isPageMarker(line: String): Boolean = PAGE_MARKER.matches(line)
 
-    /** Splits edited text into page sections without the marker lines. */
-    private fun splitSections(text: String): List<List<String>> {
-        val normalized = normalizeNewlines(text)
-        val sections = ArrayList<MutableList<String>>()
-        sections += ArrayList<String>()
-        for (line in normalized.split("\n")) {
-            if (isPageMarker(line)) {
-                sections += ArrayList<String>()
-            } else {
-                sections.last().add(line)
-            }
-        }
-        return sections.map { it.toList() }
-    }
-
     /**
      * Applies edited whole-document text to the existing pages.
      *
@@ -71,6 +57,20 @@ object DocumentTextCodec {
         return pages.mapIndexed { position, page ->
             applyLines(page, mapped[position])
         }
+    }
+
+    private fun splitSections(text: String): List<List<String>> {
+        val normalized = normalizeNewlines(text)
+        val sections = ArrayList<MutableList<String>>()
+        sections += ArrayList<String>()
+        for (line in normalized.split("\n")) {
+            if (isPageMarker(line)) {
+                sections += ArrayList<String>()
+            } else {
+                sections.last().add(line)
+            }
+        }
+        return sections.map { it.toList() }
     }
 
     private fun distribute(pages: List<PdfPage>, lines: List<String>): List<List<String>> {
@@ -100,36 +100,241 @@ object DocumentTextCodec {
                 lines = page.lines.mapIndexed { index, old -> old.copy(text = cleaned[index]) },
             )
         }
-        val tag = UUID.randomUUID().toString().take(6)
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
+        val newLines = LineLayout.autoPlaced(page.lines, cleaned, page.index, "doc")
         return page.copy(
-            lines = cleaned.mapIndexed { index, text ->
-                OcrLine(
-                    id = "p${page.index}-doc-$tag-$index",
-                    text = text,
-                    box = synthetic,
-                )
-            },
+            lines = newLines,
             layoutFallback = true,
         )
     }
 
+    // ---------------------------------------------------------------------
+    // Page sections and streaming AI edits
+    // ---------------------------------------------------------------------
+
+    /** One page section of the editor text. [marker] is the marker line, if the page has one. */
+    data class PageSection(
+        val marker: String?,
+        val lines: List<String>,
+    ) {
+        fun body(): String = lines.joinToString("\n")
+
+        fun render(): String = if (marker == null) body() else "$marker\n${body()}"
+    }
+
+    /** A contiguous group of page sections that fits one AI request. */
+    data class SectionChunk(
+        val startSection: Int,
+        val endSection: Int,
+        val text: String,
+    )
+
+    /** Splits text into page sections and keeps every marker line. Round-trips through [joinPageSections]. */
+    fun parsePageSections(text: String): List<PageSection> {
+        val normalized = normalizeNewlines(text)
+        if (normalized.isEmpty()) return emptyList()
+        val sections = ArrayList<PageSection>()
+        var currentMarker: String? = null
+        var currentLines = ArrayList<String>()
+        var started = false
+        for (line in normalized.split("\n")) {
+            if (isPageMarker(line)) {
+                if (started) {
+                    sections += PageSection(currentMarker, currentLines)
+                    currentLines = ArrayList()
+                }
+                currentMarker = line.trim()
+                started = true
+            } else {
+                currentLines += line
+                started = true
+            }
+        }
+        if (started) sections += PageSection(currentMarker, currentLines)
+        return sections
+    }
+
+    fun joinPageSections(sections: List<PageSection>): String =
+        sections.joinToString("\n") { it.render() }
+
+    /**
+     * Groups whole page sections into AI requests. A chunk never exceeds
+     * [maxChars] unless a single page section alone is larger than that.
+     */
+    fun sectionChunks(text: String, maxChars: Int): List<SectionChunk> {
+        val sections = parsePageSections(text)
+        if (sections.isEmpty()) return emptyList()
+        val limit = maxChars.coerceAtLeast(500)
+        val chunks = ArrayList<SectionChunk>()
+        var start = 0
+        while (start < sections.size) {
+            var end = start
+            var size = 0
+            while (end < sections.size) {
+                val renderedLength = sections[end].render().length
+                val extra = if (end == start) renderedLength else renderedLength + 1
+                if (end > start && size + extra > limit) break
+                size += extra
+                end += 1
+                if (size >= limit) break
+            }
+            val chunkText = sections.subList(start, end).joinToString("\n") { it.render() }
+            chunks += SectionChunk(startSection = start, endSection = end, text = chunkText)
+            start = end
+        }
+        return chunks
+    }
+
+    /** Splits one AI chunk into two halves on a page boundary, or null when it cannot be split. */
+    fun splitChunkInHalf(chunk: SectionChunk): Pair<SectionChunk, SectionChunk>? {
+        val count = chunk.endSection - chunk.startSection
+        if (count < 2) return null
+        val sections = parsePageSections(chunk.text)
+        if (sections.size != count) return null
+        val mid = count / 2
+        val first = SectionChunk(
+            startSection = chunk.startSection,
+            endSection = chunk.startSection + mid,
+            text = joinPageSections(sections.subList(0, mid)),
+        )
+        val second = SectionChunk(
+            startSection = chunk.startSection + mid,
+            endSection = chunk.endSection,
+            text = joinPageSections(sections.subList(mid, count)),
+        )
+        if (first.text.isBlank() || second.text.isBlank()) return null
+        return first to second
+    }
+
+    /**
+     * Replaces the sections in [startSection, endSection) with [replacement].
+     * Returns null when the reply changed the number of pages or the page
+     * markers, so a bad reply can never corrupt the document structure.
+     */
+    fun replaceSections(
+        text: String,
+        startSection: Int,
+        endSection: Int,
+        replacement: String,
+    ): String? {
+        val doc = parsePageSections(text)
+        if (startSection < 0 || endSection > doc.size || startSection >= endSection) return null
+        val target = doc.subList(startSection, endSection)
+        val incoming = parsePageSections(stripFences(replacement))
+        if (incoming.size != target.size) return null
+        for (index in target.indices) {
+            if (!sameMarker(target[index].marker, incoming[index].marker)) return null
+        }
+        val updated = ArrayList<PageSection>(doc.size - target.size + incoming.size)
+        updated += doc.subList(0, startSection)
+        incoming.forEachIndexed { index, section ->
+            updated += section.copy(marker = target[index].marker)
+        }
+        updated += doc.subList(endSection, doc.size)
+        return joinPageSections(updated)
+    }
+
+    /**
+     * Writes a partial streaming reply into the sections in [startSection, endSection).
+     * Completed pages update as soon as their marker arrives; pages not yet in
+     * the reply keep their current text. Returns null if the reply does not
+     * match the chunk at all.
+     */
+    fun streamPartialSections(
+        text: String,
+        startSection: Int,
+        endSection: Int,
+        partialReply: String,
+    ): String? {
+        val doc = parsePageSections(text)
+        if (startSection < 0 || endSection > doc.size || startSection >= endSection) return null
+        val cleaned = stripFences(partialReply)
+        if (cleaned.isEmpty()) return null
+        val incoming = parsePageSections(cleaned)
+        if (incoming.isEmpty()) return null
+        val updated = doc.toMutableList()
+        val limit = minOf(incoming.size, endSection - startSection)
+        var changed = false
+        for (index in 0 until limit) {
+            val targetIndex = startSection + index
+            val target = updated[targetIndex]
+            val part = incoming[index]
+            if (!sameMarker(target.marker, part.marker)) {
+                if (index == 0) return null
+                break
+            }
+            var newLines = part.lines
+            val nextMarker = updated.getOrNull(targetIndex + 1)?.marker?.trim().orEmpty()
+            if (nextMarker.isNotEmpty()) {
+                // The reply may end in the middle of the next page marker. Keep
+                // that half-typed marker line out of the finished page's text.
+                while (newLines.isNotEmpty()) {
+                    val last = newLines.last().trim()
+                    val partialMarker = last.startsWith("=") && last.length < nextMarker.length && nextMarker.startsWith(last)
+                    if (!partialMarker) break
+                    newLines = newLines.dropLast(1)
+                }
+            }
+            updated[targetIndex] = target.copy(lines = newLines)
+            changed = true
+        }
+        if (!changed) return null
+        return joinPageSections(updated)
+    }
+
+    private fun sameMarker(expected: String?, actual: String?): Boolean {
+        if (expected == null || actual == null) return expected == null && actual == null
+        return normalizeMarker(expected) == normalizeMarker(actual)
+    }
+
+    private fun normalizeMarker(line: String): String =
+        line.trim().replace(Regex("\\s+"), " ").uppercase()
+
+    private fun stripFences(content: String): String {
+        var text = normalizeNewlines(content)
+        if (text.startsWith("```")) {
+            val firstNewline = text.indexOf('\n')
+            text = if (firstNewline >= 0) text.substring(firstNewline + 1) else ""
+        }
+        val trimmedEnd = text.trimEnd()
+        if (trimmedEnd.endsWith("```")) {
+            text = trimmedEnd.dropLast(3)
+        }
+        return text
+    }
+
+    // ---------------------------------------------------------------------
+    // Whole-text AI chunking
+    // ---------------------------------------------------------------------
+
     /**
      * Splits text into line-aligned chunks for AI calls. No chunk is larger than
-     * [maxChars] unless a single line is longer than that.
+     * [maxChars] unless a single line is longer than that. A page marker is kept
+     * with the page text that follows it when possible.
      */
     fun splitIntoAiChunks(text: String, maxChars: Int = 5000): List<String> {
         val normalized = normalizeNewlines(text)
         if (normalized.isEmpty()) return emptyList()
         if (normalized.length <= maxChars) return listOf(normalized)
         val chunks = ArrayList<String>()
-        val current = StringBuilder()
+        val current = ArrayList<String>()
+        var currentLength = 0
+
+        fun appendLine(line: String) {
+            if (current.isNotEmpty()) currentLength += 1
+            current += line
+            currentLength += line.length
+        }
+
+        fun flush() {
+            if (current.isEmpty()) return
+            chunks += current.joinToString("\n")
+            current.clear()
+            currentLength = 0
+        }
+
         for (line in normalized.split("\n")) {
             if (line.length > maxChars) {
-                if (current.isNotEmpty()) {
-                    chunks += current.toString()
-                    current.clear()
-                }
+                flush()
                 var start = 0
                 while (start < line.length) {
                     val end = minOf(start + maxChars, line.length)
@@ -139,14 +344,21 @@ object DocumentTextCodec {
                 continue
             }
             val extra = if (current.isEmpty()) line.length else line.length + 1
-            if (current.length + extra > maxChars) {
-                chunks += current.toString()
-                current.clear()
+            if (currentLength + extra > maxChars) {
+                val last = current.lastOrNull()
+                val carry = if (current.size > 1 && last != null && isPageMarker(last) &&
+                    last.length + 1 + line.length <= maxChars
+                ) {
+                    current.removeAt(current.lastIndex)
+                } else {
+                    null
+                }
+                flush()
+                if (carry != null) appendLine(carry)
             }
-            if (current.isNotEmpty()) current.append('\n')
-            current.append(line)
+            appendLine(line)
         }
-        if (current.isNotEmpty()) chunks += current.toString()
+        flush()
         return chunks
     }
 
@@ -207,6 +419,37 @@ object DocumentTextCodec {
         val actual = markersOf(after)
         return expected == actual
     }
+
+    /**
+     * True when [after] keeps the page markers from [before] and did not drop
+     * the text of a page. Some models keep marker lines but skip the page
+     * content. Such a reply is incomplete and must be retried, never applied.
+     */
+    fun keepsPageText(before: String, after: String): Boolean {
+        if (!keepsPageMarkers(before, after)) return false
+        val beforeSections = parsePageSections(before)
+        val afterSections = parsePageSections(after)
+        if (beforeSections.size != afterSections.size) return false
+        var beforeTotal = 0
+        var afterTotal = 0
+        for (index in beforeSections.indices) {
+            val beforeChars = nonWhitespaceCount(beforeSections[index].lines)
+            val afterChars = nonWhitespaceCount(afterSections[index].lines)
+            beforeTotal += beforeChars
+            afterTotal += afterChars
+            if (beforeChars >= WIPED_PAGE_MIN_CHARS && afterChars == 0) return false
+            if (beforeChars >= HEAVY_LOSS_PAGE_MIN_CHARS && afterChars * 10 < beforeChars) return false
+        }
+        if (beforeTotal >= TOTAL_LOSS_MIN_CHARS && afterTotal * 2 < beforeTotal) return false
+        return true
+    }
+
+    private fun nonWhitespaceCount(lines: List<String>): Int =
+        lines.sumOf { line -> line.count { !it.isWhitespace() } }
+
+    private const val WIPED_PAGE_MIN_CHARS = 100
+    private const val HEAVY_LOSS_PAGE_MIN_CHARS = 300
+    private const val TOTAL_LOSS_MIN_CHARS = 400
 
     private fun markersOf(text: String): List<String> = normalizeNewlines(text)
         .split("\n")

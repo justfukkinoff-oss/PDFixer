@@ -25,9 +25,9 @@ object PhotoDescriptions {
     }
 
     /**
-     * Appends [description] below any existing text on [page] and switches the
-     * page to fallback overlay layout, which places all text in one clean
-     * invisible column inside the page margins. Returns the same page when the
+     * Appends [description] below any existing text on [page] as editable text
+     * lines. Every line gets its own box, like OCR lines, so the preview shows
+     * real shaded boxes that can be adjusted. Returns the same page when the
      * description is blank.
      */
     fun apply(page: PdfPage, description: String): PdfPage {
@@ -40,17 +40,14 @@ object PhotoDescriptions {
             .dropLastWhile { it.isBlank() }
         if (lines.isEmpty()) return page
 
-        val tag = UUID.randomUUID().toString().take(6)
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
-        val additions = lines.mapIndexed { position, text ->
-            OcrLine(
-                id = "p${page.index}-desc-$tag-$position",
-                text = text,
-                box = synthetic,
-            )
-        }
+        val placed = LineLayout.autoPlaced(
+            oldLines = page.lines,
+            texts = page.lines.map { it.text } + lines,
+            pageIndex = page.index,
+            idPrefix = "desc",
+        )
         return page.copy(
-            lines = page.lines + additions,
+            lines = placed,
             layoutFallback = true,
         )
     }

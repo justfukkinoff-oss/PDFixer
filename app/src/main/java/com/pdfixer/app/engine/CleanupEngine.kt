@@ -291,11 +291,7 @@ object CleanupEngine {
         if (parts.size == oldLines.size) {
             return oldLines.mapIndexed { i, old -> old.copy(text = parts[i]) } to alreadyFallback
         }
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
-        val tag = UUID.randomUUID().toString().take(6)
-        val newLines = parts.mapIndexed { i, text ->
-            OcrLine(id = "p$pageIndex-auto-$tag-$i", text = text, box = synthetic)
-        }
+        val newLines = LineLayout.autoPlaced(oldLines, parts, pageIndex, "auto")
         return newLines to true
     }
 
@@ -318,12 +314,8 @@ object CleanupEngine {
                 lines = page.lines.mapIndexed { i, old -> old.copy(text = parts[i]) },
             )
         }
-        val tag = UUID.randomUUID().toString().take(6)
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
         return page.copy(
-            lines = parts.mapIndexed { i, text ->
-                OcrLine(id = "p${page.index}-clean-$tag-$i", text = text, box = synthetic)
-            },
+            lines = LineLayout.autoPlaced(page.lines, parts, page.index, "clean"),
             layoutFallback = true,
         )
     }

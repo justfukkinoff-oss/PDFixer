@@ -6,7 +6,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material3.CircularProgressIndicator
@@ -26,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.pdfixer.app.ui.theme.PDFixerTheme
 
 @Composable
 fun PDFixerApp(viewModel: MainViewModel = viewModel()) {
@@ -42,12 +45,13 @@ fun PDFixerApp(viewModel: MainViewModel = viewModel()) {
         viewModel.consumeMessage(state.messageId)
     }
 
-    Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-        when {
-            state.initializing -> StartupScreen()
-            state.screen == AppScreen.HOME -> HomeScreen(state, viewModel, snackbarHostState)
-            state.screen == AppScreen.PROCESSING -> ProcessingScreen(state, viewModel, snackbarHostState)
-            else -> DocumentEditorScreen(state, viewModel, snackbarHostState)
+    PDFixerTheme(themeMode = state.themeMode) {
+        Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+            if (state.initializing) {
+                StartupScreen()
+            } else {
+                DocumentEditorScreen(state, viewModel, snackbarHostState)
+            }
         }
     }
 }
@@ -56,12 +60,12 @@ fun PDFixerApp(viewModel: MainViewModel = viewModel()) {
 private fun StartupScreen() {
     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Surface(shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.primary) {
+            Surface(shape = RoundedCornerShape(20.dp), color = MaterialTheme.colorScheme.primary) {
                 Icon(
                     imageVector = Icons.Rounded.PictureAsPdf,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(56.dp),
+                    modifier = Modifier.size(64.dp).padding(14.dp),
                 )
             }
             Spacer(Modifier.height(16.dp))

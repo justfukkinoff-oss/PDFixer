@@ -172,7 +172,7 @@ fun AiSettingsDialog(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "Use your own AI key. Nothing is sent until you tap an AI button, and every AI change needs your approval in a before/after preview.",
+                text = "Use your own AI key. Nothing is sent until you tap Fix with AI. Corrected text streams into the editor and is saved as it arrives.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

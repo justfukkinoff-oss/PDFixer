@@ -1,6 +1,6 @@
 # PDFixer
 
-A dummy-proof Android app for cleaning PDFs. Users never need regex, sed, or scripts. Every cleanup is a button, a plain-English request, or a familiar Find & Replace action.
+A dummy-proof Android app for cleaning PDFs. PDFixer opens straight to a text editor. Upload a PDF, watch it split into pages and read by on-device OCR, edit the text with simple tools, fix it with your own AI model in a chat, check the text positions on the page preview, and export a new searchable PDF.
 
 **Kotlin · Jetpack Compose · MVVM · minSdk 26 · targetSdk 35**
 
@@ -11,7 +11,7 @@ A dummy-proof Android app for cleaning PDFs. Users never need regex, sed, or scr
 3. Download the artifact named `pdfixer-debug-apk-<run number>`.
 4. Unzip it and install `app-debug.apk` on an Android 8.0+ phone or tablet. Allow "install unknown apps" for your browser or file manager if Android asks.
 
-The workflow runs on every push, pull request, and manual dispatch. It runs all unit tests, builds the debug APK, and uploads it as an artifact. It uses JDK 17 and the checked-in Gradle wrapper.
+The workflow runs on pushes to `main` and `PDFixer-Pro`, pull requests, and manual dispatch. It runs all unit tests, builds the debug APK, and uploads it as an artifact. It uses JDK 17 and the checked-in Gradle wrapper.
 
 ## Build locally
 
@@ -23,25 +23,30 @@ The workflow runs on every push, pull request, and manual dispatch. It runs all 
 
 You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug build uses application ID `com.pdfixer.app.debug`.
 
-## The four-stage pipeline
+## How it works
 
-1. **Flatten** — Import any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200–300 DPI. The original text layer is discarded, so broken text can never leak into the new file.
-2. **Read text** — On-device ML Kit text recognition runs page by page. Each line is stored with its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. To swap OCR engines, implement [`OcrEngine`](app/src/main/java/com/pdfixer/app/ocr/OcrEngine.kt) with Tesseract and return the same `OcrLine` data. The rest of the app does not change.
-3. **Clean** — Edit pages with:
-   - **AI Cleanup (optional BYOK)**: one-tap presets described below.
-   - One-tap fixes for every page: **Fix Extra Spaces**, **Fix Line-Break Hyphens**, **Fix Encoding/Ligatures**, plus **Spellcheck highlights**, **Undo**, and **Redo**.
-   - A selection menu: select text in any line, then **Replace on page**, **Replace in document**, or **Save as personal fix rule**.
-   - **Find & Replace** with Match case, Whole word, live match counts, and an optional collapsed regex switch.
-   - **AI Cleanup (optional BYOK)**: one-tap presets. Page-image presets (clean OCR text, fix OCR misreads, fix names and numbers) send each page image plus its OCR text. Text presets (remove headers/footers/page numbers, join line numbers, fix spelling and punctuation, join hyphenated words, tidy spacing) send only the document text in one request sized to the selected model. A custom instruction box is also available. Every card states what it sends.
-   - **Plain-English rule box**: common phrases map offline to fixed, reviewed Kotlin regex recipes. Unknown phrases get examples instead of an invented rule. Optional BYOK AI can turn harder instructions into rules or clean a hard page.
-   - **Describe photo pages (optional AI)**: pick pages that are photos or diagrams, including pages with no OCR text. PDFixer sends the selected page images to a vision-capable provider, asks for a detailed description, and shows it in the Before/After preview. On apply, the description becomes editable text and exports as invisible searchable text over the unchanged page image. This helps text-only AI models and search tools understand mixed documents.
-   - **Before/After preview**: every offline rule, saved rule, and AI suggestion opens a line-by-line diff. Nothing is applied until the user taps **Apply changes**. AI rules can also be saved to the personal library.
-   - **Saved rules drawer**: toggle rules on/off, reorder them, preview one rule or all enabled rules, and import/export simple `s/find/replace/flags` rule-pack text files. Sed syntax stays in this advanced drawer; the main UI never asks for it.
-4. **Export** — Always a **new file** through SAF CreateDocument:
-   - **Searchable PDF**: flattened page JPEGs plus an invisible text layer (PDF text rendering mode `3 Tr`) positioned from the cleaned line boxes.
+1. **Upload** — The app opens directly to the text editor with an **Upload PDF** button in the center. Pick any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200, 250, or 300 DPI (default 300). The original text layer is discarded, so broken text can never leak into the new file.
+2. **Live import status** — A status bar at the top and a progress panel show each stage in real time: opening the PDF, converting page images, then OCR page by page with a page counter and line count. Import can be cancelled.
+3. **OCR and boxes** — On-device ML Kit text recognition runs page by page on a background thread with a timeout. Blank or low-contrast pages get a contrast-enhanced retry and a 1.5x upscale retry before they are reported as blank. Every line stores its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. Line boxes come from ML Kit word boxes. When text edits change the line count, `LineLayout` places new boxes in reading order with realistic line heights instead of squeezing all text into one box.
+4. **Edit** — When OCR finishes, the text loads into the editor. The bottom quick-access toolbar holds:
+   - **Undo** and **Redo** with text snapshots, including box moves.
+   - **Find & Replace** with live match counts, replace first or all, match case, whole word, and an optional regex mode.
+   - **Spellcheck**, which shows a suspect-word count.
+   - **Spaces**, which removes extra spaces.
+   - **Tools**: join line-break hyphens, fix ligatures and encoding, and remove empty lines.
+   - **Fix with AI** (optional, bring your own key).
+   - **Preview & Export**.
+5. **Fix with AI** — A chat-style screen shows your instruction, the model's streaming reply, and any thinking text the provider reports (thinking is never written into the document). Corrected text streams straight into the editor and is saved as it arrives. The document is sent in parts that follow whole pages. If a call stops or fails, completed parts stay in the editor and are saved in the draft, and **Retry remaining** sends only the parts that are not done yet. A reply that drops or changes page markers, or wipes page text, is rejected; too-large or cut-off parts are split in half and retried automatically. OCR text edits stay disabled while the AI runs, and manual edits made while paused are used when you retry.
+6. **Check text positions** — When the AI fix completes, a page preview opens automatically (it is also available from **Preview & Export**). The page image is shown with a shaded box for every text line. Tap a box to select it, drag it to move it, or drag its corner dot to resize it. This matters for searching, highlighting, and redaction on the finished PDF. **Reset page** spreads the boxes again, and the page can be changed with the arrows.
+7. **Export** — Always a **new file** through SAF CreateDocument:
+   - **Searchable PDF**: page JPEGs plus an invisible text layer (PDF text rendering mode `3 Tr`) placed from the line boxes.
    - **Plain text (.txt)** and **Markdown (.md)**.
 
-Drafts are saved automatically after edits and restored on the next launch. Progress is shown per page, and import/export can be cancelled.
+Drafts are saved automatically while you type, while the AI streams, and when box edits end. They are restored on the next launch, including the AI session, so a retry after closing the app still sends only the remaining parts.
+
+## Themes
+
+PDFixer follows Material 3 with a modern black, gray, blue, and cyan palette. The theme menu in the top bar has **Dark**, **Light**, and **Follow system**. Dark is the default. The choice is saved on the device.
 
 ## Rasterization trade-offs
 
@@ -50,10 +55,10 @@ Flattening removes the old text layer and gives one predictable visual source of
 | DPI | A4-like page pixels | Trade-off |
 | --- | --- | --- |
 | 200 | ~1700 × 2200 | Smallest files and lowest memory use; small print is softer and OCR is less accurate. |
-| 250 (default) | ~2125 × 2750 | Good balance for most documents, receipts, and letters. |
-| 300 | ~2550 × 3300 | Sharpest small text and best OCR; largest files and highest memory use. |
+| 250 | ~2125 × 2750 | Good balance for most documents, receipts, and letters. |
+| 300 (default) | ~2550 × 3300 | Sharpest small text and best OCR; largest files and highest memory use. |
 
-Each page is rasterized, OCRed, and exported one at a time so every page bitmap is not held in memory at once. A very large page at high DPI can run out of memory; PDFixer reports this and asks for a lower DPI. Pages with tiny PDF dimensions are enlarged at the same aspect ratio to at least 1280 px on the long side and 64 px on the short side before OCR, so ML Kit's 32 px minimum does not reject compressed PDFs.
+Each page is rasterized, OCRed, and exported one at a time so every page bitmap is not held in memory at once. A very large page at high DPI can run out of memory; PDFixer reports this and suggests a lower DPI. Pages with tiny PDF dimensions are enlarged at the same aspect ratio to at least 1280 px on the long side and 64 px on the short side before OCR, so ML Kit's 32 px minimum does not reject compressed PDFs.
 
 The new PDF's text layer uses standard Helvetica with WinAnsi encoding, so Latin text, numbers, and common punctuation stay searchable. Characters outside that set cannot be represented by this lightweight built-in font and may not search correctly.
 
@@ -61,21 +66,20 @@ The new PDF's text layer uses standard Helvetica with WinAnsi encoding, so Latin
 
 - PDFixer never writes to the imported document URI. It first copies the PDF into app-private storage.
 - Every export uses `ActivityResultContracts.CreateDocument`, so Android asks where to put the new file. No storage permission is needed.
-- The draft and personal rules live in app-private storage. "Start a new PDF" discards only the draft.
-- The page image is always the visible content. If cleaned text is merged, split, or otherwise no longer matches the original line boxes, `OverlayLayout` falls back to wrapping the text into one clean column inside 5% page margins. The page image does not change, and the page shows a "Text layer: automatic layout" note.
+- The draft, AI key, and theme choice live in app-private storage. **Upload new PDF** or **Close document** discards only the draft.
+- The page image is always the visible content. Text boxes edited in the preview are used directly. If a page's boxes are missing or unusable, `OverlayLayout` falls back to wrapping the text into one clean column inside 5% page margins. The page image does not change.
 
 ## BYOK AI key safety
 
-AI is optional and off by default. Offline phrases and one-tap fixes never send data anywhere. When the user taps an AI button:
+AI is optional and off by default. Manual editing, OCR, spellcheck, and export never send data anywhere. When the user starts an AI fix:
 
 - The endpoint must be `https://`. Redirects are disabled so the `Authorization` header cannot be forwarded to another host.
 - The API key is encrypted with AES-256-GCM using a key held in **Android Keystore**. Only the IV and ciphertext are stored in SharedPreferences. The key is never put in Compose UI state, drafts, logs, or rule packs. Encrypted key storage is excluded from Android backup.
 - The network client has no logging interceptor and errors never include the key.
-- Requests stream directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for 11 providers and support for any custom endpoint). PDFixer has no server. Streaming shows live progress, and transient HTTP errors (429/5xx) and network failures retry with backoff.
-- AI settings can load the provider's live model list and search it. Model limits from the list (context window, output limit, image support) are used to size requests, so a normal document is sent in one request when the model supports it. If a provider reports the input is too long or the reply was cut off, only that part is split and retried.
-- Page-image cleanup presets and "Describe photo pages" send the selected page images and, for OCR cleanup, the page text to that provider. Text presets and the custom instruction send only the document text. Each card in the AI Cleanup dialog states what it sends. For rule requests, a text sample of up to three pages is sent. Users should only use a provider they trust with that content.
-- All dialogs draw inside the main app window with the window's safe insets, and the review preview scrolls its content and its Cancel / Apply buttons, so no button hides behind the navigation bar.
-- AI output is untrusted: rule patterns are length-limited, compiled, and rejected if invalid. Every result needs the user's approval in the Before/After preview.
+- Requests stream directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for 11 providers and support for any custom endpoint). PDFixer has no server. Streaming uses server-sent events, and transient HTTP errors (429/5xx) and network failures retry with backoff.
+- AI settings can load the provider's live model list and search it. Model limits from the list (context window, output limit) are used to size each part, so a document that fits is sent in fewer requests. If a provider reports the input is too long, the reply was cut off, or the reply skips page text, only that part is split and retried.
+- Only the document text goes to the provider for **Fix with AI**. Page images stay on the device.
+- AI output is untrusted. Replies are checked for missing page markers and missing page text before they are applied. Bad replies are reverted, never kept.
 
 ## Tests
 
@@ -86,25 +90,26 @@ AI is optional and off by default. Offline phrases and one-tap fixes never send 
 The JVM tests cover:
 
 - **Built-in cleanup buttons** — `CleanupEngineTest`: extra spaces, line-break hyphens (including box union and soft hyphens), encoding/ligatures, rule application, and line remapping.
-- **Natural language to rule mapping** — `NaturalLanguageRulesTest`: fixed recipes, polite phrasing, dynamic quoted replacements that keep case, no-match suggestions.
-- **Rule pack import/export** — `SedPackTest`: flags, escaping, alternate delimiters, backreferences, malformed lines, and round trips.
-- **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback layout.
-- **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and overlay fallback text.
-- **AI model catalog** — `AiModelCatalogTest`: endpoint and model-list URLs, model list parsing (OpenAI, OpenRouter, Groq, Gemini, plain arrays), context and output estimates, chunk sizing, vision detection, and provider error detection.
-- Plus `SearchablePdfWriterTest` (PDF objects, xref offsets, invisible text, encodings, txt/md export, previews), `FindReplaceEngineTest`, `AiRuleParserTest`, and `TextDiffTest`.
+- **Line layout and box editing** — `LineLayoutTest`: auto-placed box order, page bounds, line height, and box move/resize limits.
+- **Document text, streaming, and resume** — `DocumentTextCodecTest` and `DocumentTextStreamingTest`: page markers, page-section chunking, partial streaming into the editor, replacing only target pages, rejecting changed or missing markers, and splitting parts.
+- **Find & replace** — `FindReplaceEngineTest`: plain, match case, whole word, regex, replace all, and replace first.
+- **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback.
+- **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and separate boxes.
+- **AI model catalog** — `AiModelCatalogTest`: endpoint and model-list URLs, model list parsing, context and output estimates, chunk sizing, and provider error detection.
+- Plus `AiRuleParserTest`, `NaturalLanguageRulesTest`, `SedPackTest`, `SearchablePdfWriterTest`, `TextDiffTest`, and `OcrLineMergerTest`.
 
 ## Project layout
 
 ```
 app/src/main/java/com/pdfixer/app/
-  domain/model/      Draft, page, line, rule, preview, coordinate mapper
-  engine/            Cleanup, find/replace, natural-language mapper, sed packs,
-                     spellchecker, overlay layout, searchable PDF writer, AI parser
-  ocr/               Pluggable OcrEngine + ML Kit implementation
+  domain/model/      Draft, page, line, AI session, theme and tool enums, coordinate mapper
+  engine/            Cleanup, line layout and box editing, document text codec,
+                     find/replace, spellchecker, overlay layout, searchable PDF writer, AI parser
+  ocr/               Pluggable OcrEngine + ML Kit implementation + image ops
   pdf/               PdfRenderer flattener + streaming PdfExporter
-  data/              DraftStore (draft autosave and personal rules)
+  data/              DraftStore (versioned draft autosave)
   security/          SecureKeyStore (Android Keystore AES-GCM)
-  ui/                Compose screens, theme, MainViewModel
+  ui/                Editor screen, AI chat overlay, box preview, theme, MainViewModel
 .github/workflows/android.yml   Tests + debug APK build + artifact upload
 ```
 
@@ -113,4 +118,5 @@ app/src/main/java/com/pdfixer/app/
 - ML Kit's bundled Latin text recognizer is used. Other scripts need a different `OcrEngine`.
 - OCR quality depends on scan quality, skew, and DPI. The editor is designed to catch and fix mistakes, not to hide them.
 - The PDF text layer does not change the visible page image. Text edits are for searching, copying, and text exports.
+- The spellchecker uses a bundled word list, so names, addresses, and legal terms are often counted as suspects.
 - Only the debug APK is built. Release signing and store packaging are not configured.

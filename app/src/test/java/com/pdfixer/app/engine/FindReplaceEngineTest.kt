@@ -32,6 +32,16 @@ class FindReplaceEngineTest {
     }
 
     @Test
+    fun replaceFirstChangesOnlyTheFirstMatch() {
+        val text = "cat catalog cat"
+        val options = FindOptions(find = "cat", replaceWith = "dog")
+        assertEquals("dog catalog cat", FindReplaceEngine.replaceFirst(text, options))
+        assertEquals(text, FindReplaceEngine.replaceFirst(text, FindOptions(find = "zzz", replaceWith = "x")))
+        val regex = FindOptions(find = "(\\w+) (\\w+)", replaceWith = "\$2, \$1", matchCase = true, regex = true)
+        assertEquals("Smith, John", FindReplaceEngine.replaceFirst("John Smith", regex))
+    }
+
+    @Test
     fun plainReplaceSupportsMatchCaseAndWholeWord() {
         val text = "Cat catalog cat"
         val strict = FindOptions(find = "cat", matchCase = true, wholeWord = true)

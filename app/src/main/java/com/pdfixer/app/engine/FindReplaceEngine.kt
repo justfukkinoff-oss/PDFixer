@@ -52,6 +52,15 @@ object FindReplaceEngine {
         return regex.replace(text, replacement)
     }
 
+    /** Replaces only the first match in plain text. */
+    fun replaceFirst(text: String, options: FindOptions): String {
+        if (options.find.isEmpty() || text.isEmpty() || findError(options) != null) return text
+        val regex = compile(options)
+        if (regex.find(text) == null) return text
+        val replacement = if (options.regex) options.replaceWith else Regex.escapeReplacement(options.replaceWith)
+        return regex.replaceFirst(text, replacement)
+    }
+
     /**
      * Replaces all matches on the selected pages. Line count changes automatically
      * trigger the exporter's graceful layout fallback.

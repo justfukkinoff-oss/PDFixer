@@ -1,29 +1,28 @@
 package com.pdfixer.app.ui
 
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,27 +30,35 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.AutoFixHigh
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.FileDownload
-import androidx.compose.material.icons.rounded.Image
-import androidx.compose.material.icons.rounded.KeyboardArrowLeft
-import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NoteAdd
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Redo
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SpaceBar
+import androidx.compose.material.icons.rounded.Spellcheck
 import androidx.compose.material.icons.rounded.TextSnippet
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.Button
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -67,41 +74,54 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.OffsetMapping
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.pdfixer.app.domain.model.ExportFormat
-import com.pdfixer.app.domain.model.PdfPage
+import com.pdfixer.app.domain.model.PipelineStage
 import com.pdfixer.app.domain.model.ProgressInfo
-import com.pdfixer.app.engine.ai.AiCleanupPresets
-import com.pdfixer.app.engine.ai.AiModelCatalog
+import com.pdfixer.app.domain.model.TextTool
+import com.pdfixer.app.domain.model.ThemeMode
+import com.pdfixer.app.engine.FindReplaceEngine
+import com.pdfixer.app.engine.Spellchecker
+import com.pdfixer.app.engine.SuspectSpan
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 /**
- * Clean, full-screen document editor.
+ * The main screen. It opens straight into a full-screen text editor.
+ * With no document it shows an Upload PDF button in the center. While a PDF is
+ * imported, a live status bar shows splitting and OCR progress. When the text is
+ * ready it loads into the editor.
  *
- * All pages are edited in one text box. Page breaks are visible marker lines
- * such as `=== PAGE 2 ===`. The bottom bar has the two main actions: AI Cleanup
- * (preset image+text cleanup, preset text fixes, or a custom instruction) and
- * Export.
- *
- * Every dialog is drawn inside the main window above the system bars, so no
- * button can hide behind the navigation bar.
+ * The bottom toolbar holds the manual (non-AI) tools: undo, redo, find and
+ * replace, spellcheck, remove extra spaces, and more text tools. "Fix with AI"
+ * opens the chat, and "Preview & Export" opens the PDF box preview.
  */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DocumentEditorScreen(
     state: UiState,
@@ -109,14 +129,15 @@ fun DocumentEditorScreen(
     snackbarHostState: SnackbarHostState,
 ) {
     var showAiSettings by remember { mutableStateOf(false) }
-    var showRules by remember { mutableStateOf(false) }
+    var showTools by remember { mutableStateOf(false) }
+    var showStartOver by remember { mutableStateOf(false) }
     var showExport by remember { mutableStateOf(false) }
-    var showAiCleanup by remember { mutableStateOf(false) }
-    var showStartOverConfirm by remember { mutableStateOf(false) }
-    var showPageImage by remember { mutableStateOf(false) }
-    var showPhotoDescribe by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
+    var themeMenuOpen by remember { mutableStateOf(false) }
+    var moreMenuOpen by remember { mutableStateOf(false) }
 
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importPdf(uri)
+    }
     val pdfExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/pdf")) { uri ->
         if (uri != null) viewModel.exportDocument(uri, ExportFormat.PDF)
     }
@@ -126,11 +147,9 @@ fun DocumentEditorScreen(
     val mdExportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/markdown")) { uri ->
         if (uri != null) viewModel.exportDocument(uri, ExportFormat.MD)
     }
-    val importPackLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) viewModel.importRulePack(uri)
-    }
-    val exportPackLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/plain")) { uri ->
-        if (uri != null) viewModel.exportRulePack(uri)
+
+    fun startUpload() {
+        pdfPicker.launch(arrayOf("application/pdf"))
     }
 
     fun startExport(format: ExportFormat) {
@@ -143,527 +162,1044 @@ fun DocumentEditorScreen(
         }
     }
 
-    LaunchedEffect(state.pendingPreview) {
-        if (state.pendingPreview != null) {
-            showAiCleanup = false
-            showPhotoDescribe = false
-        }
-    }
-
-    fun openPhotoDescribe() {
-        viewModel.clearPhotoDescribeError()
-        showAiCleanup = false
-        showPhotoDescribe = true
-    }
-
-    val pageWord = if (state.pages.size == 1) "page" else "pages"
-
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = state.documentName.ifBlank { "Document" },
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = "${state.pages.size} $pageWord · saved automatically",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = viewModel::undo, enabled = state.canUndo) {
-                        Icon(Icons.Rounded.Undo, contentDescription = "Undo")
-                    }
-                    IconButton(onClick = viewModel::redo, enabled = state.canRedo) {
-                        Icon(Icons.Rounded.Redo, contentDescription = "Redo")
-                    }
-                    Box {
-                        IconButton(onClick = { menuOpen = true }) {
-                            Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
-                        }
-                        DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Saved rules") },
-                                leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    showRules = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("View page image") },
-                                leadingIcon = { Icon(Icons.Rounded.Image, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    showPageImage = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Describe photo pages (AI)") },
-                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    openPhotoDescribe()
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("AI settings") },
-                                leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    showAiSettings = true
-                                },
-                            )
-                            DropdownMenuItem(
-                                text = { Text("Start a new PDF") },
-                                leadingIcon = { Icon(Icons.Rounded.NoteAdd, contentDescription = null) },
-                                onClick = {
-                                    menuOpen = false
-                                    showStartOverConfirm = true
-                                },
-                            )
-                        }
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
-            )
-        },
-        bottomBar = {
-            Surface(tonalElevation = 3.dp, color = MaterialTheme.colorScheme.surface) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .navigationBarsPadding()
-                        .imePadding()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    state.aiBusyLabel?.let { label ->
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = label,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                            Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.primary) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PictureAsPdf,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(6.dp).size(18.dp),
+                                )
+                            }
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Text(
+                                    text = if (state.hasDocument) state.documentName.ifBlank { "Document" } else "PDFixer",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = when {
+                                        state.importing -> "Reading your PDF…"
+                                        state.hasDocument -> {
+                                            val pageWord = if (state.pages.size == 1) "page" else "pages"
+                                            "${state.pages.size} $pageWord · ${formatNumber(state.editorText.length)} characters · saved"
+                                        }
+                                        else -> "Editor ready · upload a PDF to begin"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        FilledTonalButton(
-                            onClick = { showAiCleanup = true },
-                            enabled = state.aiBusyLabel == null && state.pages.isNotEmpty(),
-                            modifier = Modifier.weight(1f).height(52.dp),
-                            shape = RoundedCornerShape(14.dp),
-                        ) {
-                            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("AI Cleanup")
+                    },
+                    actions = {
+                        Box {
+                            IconButton(onClick = { themeMenuOpen = true }) {
+                                Icon(Icons.Rounded.Palette, contentDescription = "Theme")
+                            }
+                            DropdownMenu(expanded = themeMenuOpen, onDismissRequest = { themeMenuOpen = false }) {
+                                for (mode in listOf(ThemeMode.DARK, ThemeMode.LIGHT, ThemeMode.SYSTEM)) {
+                                    DropdownMenuItem(
+                                        text = { Text(themeLabel(mode)) },
+                                        leadingIcon = {
+                                            if (state.themeMode == mode) {
+                                                Icon(Icons.Rounded.Check, contentDescription = "Selected")
+                                            } else {
+                                                Spacer(Modifier.size(24.dp))
+                                            }
+                                        },
+                                        onClick = {
+                                            themeMenuOpen = false
+                                            viewModel.setThemeMode(mode)
+                                        },
+                                    )
+                                }
+                            }
                         }
-                        Button(
-                            onClick = { showExport = true },
-                            enabled = !state.hasBusyExport && state.pages.isNotEmpty(),
-                            modifier = Modifier.weight(1f).height(52.dp),
-                            shape = RoundedCornerShape(14.dp),
-                        ) {
-                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Export")
+                        IconButton(onClick = { showAiSettings = true }) {
+                            Icon(Icons.Rounded.Settings, contentDescription = "AI settings")
                         }
+                        Box {
+                            IconButton(onClick = { moreMenuOpen = true }) {
+                                Icon(Icons.Rounded.MoreVert, contentDescription = "More options")
+                            }
+                            DropdownMenu(expanded = moreMenuOpen, onDismissRequest = { moreMenuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Upload new PDF") },
+                                    leadingIcon = { Icon(Icons.Rounded.UploadFile, contentDescription = null) },
+                                    enabled = !state.importing && !state.aiRunning,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        if (state.hasDocument) showStartOver = true else startUpload()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Find & replace") },
+                                    leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                                    enabled = state.hasDocument && !state.aiRunning,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        viewModel.openFind()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Text tools") },
+                                    leadingIcon = { Icon(Icons.Rounded.Build, contentDescription = null) },
+                                    enabled = state.hasDocument && !state.aiRunning,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        showTools = true
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("AI settings") },
+                                    leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        showAiSettings = true
+                                    },
+                                )
+                                if (state.hasDocument) {
+                                    DropdownMenuItem(
+                                        text = { Text("Close document") },
+                                        leadingIcon = { Icon(Icons.Rounded.Close, contentDescription = null) },
+                                        enabled = !state.aiRunning && !state.importing,
+                                        onClick = {
+                                            moreMenuOpen = false
+                                            showStartOver = true
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        titleContentColor = MaterialTheme.colorScheme.onSurface,
+                    ),
+                )
+            },
+            bottomBar = {
+                if (state.hasDocument && !state.importing) {
+                    EditorBottomBar(
+                        state = state,
+                        viewModel = viewModel,
+                        onFind = viewModel::openFind,
+                        onTools = { showTools = true },
+                    )
+                }
+            },
+            snackbarHost = { SnackbarHost(snackbarHostState) },
+            containerColor = MaterialTheme.colorScheme.background,
+        ) { padding ->
+            Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+                if (state.importing) {
+                    ImportStatusBar(state.processing)
+                }
+                if (state.spellcheckEnabled && state.hasDocument) {
+                    SpellcheckBar(count = state.spellcheckCount, onDisable = viewModel::toggleSpellcheck)
+                }
+                Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    when {
+                        state.importing -> ImportCenterPanel(
+                            progress = state.processing,
+                            onCancel = viewModel::cancelProcessing,
+                        )
+                        !state.hasDocument -> UploadEmptyState(
+                            dpi = state.dpi,
+                            onDpiChange = viewModel::onDpiChange,
+                            onUpload = ::startUpload,
+                        )
+                        else -> EditorPane(state = state, viewModel = viewModel)
                     }
                 }
-            }
-        },
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        containerColor = MaterialTheme.colorScheme.background,
-    ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
-            if (state.pages.size > 1) {
-                Text(
-                    text = "All pages are in one text box. Lines like === PAGE 2 === mark page breaks.",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 2.dp),
-                )
-            }
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            ) {
-                BasicTextField(
-                    value = state.editorText,
-                    onValueChange = viewModel::onEditorTextChange,
-                    modifier = Modifier.fillMaxSize().padding(14.dp),
-                    textStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                )
             }
         }
-    }
 
-    state.pendingPreview?.let { preview ->
-        PreviewDialog(
-            preview = preview,
-            onDismiss = viewModel::dismissPreview,
-            onApply = viewModel::applyPendingPreview,
-        )
-    }
+        if (state.aiChatOpen) {
+            AiChatOverlay(
+                state = state,
+                viewModel = viewModel,
+                onOpenSettings = { showAiSettings = true },
+            )
+        }
 
-    if (showAiCleanup && state.pendingPreview == null) {
-        AiCleanupDialog(
-            state = state,
-            viewModel = viewModel,
-            onDismiss = { showAiCleanup = false },
-            onOpenSettings = {
-                showAiCleanup = false
-                showAiSettings = true
-            },
-            onOpenPhotoDescribe = { openPhotoDescribe() },
-        )
-    }
+        if (state.boxPreviewOpen) {
+            BoxPreviewScreen(
+                state = state,
+                viewModel = viewModel,
+                onExport = { showExport = true },
+            )
+        }
 
-    if (showPhotoDescribe && state.pendingPreview == null) {
-        DescribePhotosDialog(
-            state = state,
-            viewModel = viewModel,
-            onDismiss = { showPhotoDescribe = false },
-            onOpenSettings = {
-                showPhotoDescribe = false
-                showAiSettings = true
-            },
-        )
-    }
+        if (showExport) {
+            ExportOptionsDialog(
+                onDismiss = { showExport = false },
+                onPick = ::startExport,
+            )
+        }
 
-    if (showAiSettings) {
-        AiSettingsDialog(
-            settings = state.aiSettings,
-            onDismiss = { showAiSettings = false },
-            onSave = { endpoint, model, apiKey, removeKey ->
-                viewModel.saveAiSettings(endpoint, model, apiKey, removeKey)
-            },
-            models = state.aiModels,
-            modelsLoading = state.aiModelsLoading,
-            modelsError = state.aiModelsError,
-            modelsEndpoint = state.aiModelsEndpoint,
-            onLoadModels = viewModel::fetchAiModels,
-            testing = state.aiTesting,
-            testStatus = state.aiTestStatus,
-            onTest = viewModel::testAiConnection,
-            onClearTest = viewModel::clearAiTestStatus,
-        )
-    }
+        if (state.findOpen && !state.aiChatOpen && !state.boxPreviewOpen) {
+            FindReplaceDialog(
+                state = state,
+                viewModel = viewModel,
+                onDismiss = viewModel::closeFind,
+            )
+        }
 
-    if (showRules) {
-        RulesSheet(
-            rules = state.rules,
-            onDismiss = { showRules = false },
-            onToggle = viewModel::toggleRule,
-            onMove = viewModel::moveRule,
-            onApplyRule = { id ->
-                showRules = false
-                viewModel.applySavedRule(id)
-            },
-            onApplyEnabled = {
-                showRules = false
-                viewModel.previewEnabledRules()
-            },
-            onDelete = viewModel::deleteRule,
-            onImportPack = {
-                showRules = false
-                importPackLauncher.launch(arrayOf("text/*", "application/octet-stream"))
-            },
-            onExportPack = {
-                showRules = false
-                exportPackLauncher.launch("pdfixer-rules.sed")
-            },
-        )
-    }
+        if (showTools) {
+            EditorToolsDialog(
+                onDismiss = { showTools = false },
+                onPick = { tool ->
+                    showTools = false
+                    viewModel.runTextTool(tool)
+                },
+            )
+        }
 
-    if (showExport) {
-        DocumentExportDialog(
-            onDismiss = { showExport = false },
-            onPick = { format -> startExport(format) },
-        )
-    }
+        if (showAiSettings) {
+            AiSettingsDialog(
+                settings = state.aiSettings,
+                onDismiss = { showAiSettings = false },
+                onSave = { endpoint, model, apiKey, removeKey ->
+                    viewModel.saveAiSettings(endpoint, model, apiKey, removeKey)
+                },
+                models = state.aiModels,
+                modelsLoading = state.aiModelsLoading,
+                modelsError = state.aiModelsError,
+                modelsEndpoint = state.aiModelsEndpoint,
+                onLoadModels = viewModel::fetchAiModels,
+                testing = state.aiTesting,
+                testStatus = state.aiTestStatus,
+                onTest = viewModel::testAiConnection,
+                onClearTest = viewModel::clearAiTestStatus,
+            )
+        }
 
-    state.exportProgress?.let { progress ->
-        DocumentExportProgressDialog(progress = progress, onCancel = viewModel::cancelExport)
-    }
+        if (showStartOver) {
+            AppDialog(
+                onDismissRequest = { showStartOver = false },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Rounded.NoteAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Upload a new PDF?")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showStartOver = false }) { Text("Keep current") }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showStartOver = false
+                            startUpload()
+                        },
+                    ) {
+                        Text("Choose PDF")
+                    }
+                },
+            ) {
+                Text("Your current draft and edits will be discarded as soon as you pick a new PDF. Files you already exported are not changed.")
+            }
+        }
 
-    if (showPageImage) {
-        PageImageDialog(
-            pages = state.pages,
-            startPage = state.currentPage,
-            onDismiss = { showPageImage = false },
-        )
+        state.exportProgress?.let { progress ->
+            ExportProgressDialog(progress = progress, onCancel = viewModel::cancelExport)
+        }
     }
+}
 
-    if (showStartOverConfirm) {
-        AppDialog(
-            onDismissRequest = { showStartOverConfirm = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Rounded.NoteAdd, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Start a new PDF?")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showStartOverConfirm = false }) { Text("Keep editing") }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showStartOverConfirm = false
-                        viewModel.confirmStartOver()
-                    },
-                ) {
-                    Text("Discard draft", color = MaterialTheme.colorScheme.error)
-                }
-            },
-        ) {
-            Text("Your current draft and edits will be discarded. The original PDF and any files you already exported are not touched.")
+private fun themeLabel(mode: ThemeMode): String = when (mode) {
+    ThemeMode.DARK -> "Dark"
+    ThemeMode.LIGHT -> "Light"
+    ThemeMode.SYSTEM -> "Follow system"
+}
+
+private fun formatNumber(value: Int): String {
+    val digits = value.toString()
+    val out = StringBuilder()
+    for ((position, char) in digits.withIndex()) {
+        if (position > 0 && (digits.length - position) % 3 == 0) out.append(',')
+        out.append(char)
+    }
+    return out.toString()
+}
+
+// -------------------------------------------------------------------------
+// Import status and upload screen
+// -------------------------------------------------------------------------
+
+@Composable
+private fun ImportStatusBar(progress: ProgressInfo?) {
+    val stage = progress?.stage ?: PipelineStage.FLATTEN
+    val isOcr = stage == PipelineStage.OCR
+    val step = if (isOcr) 2 else 1
+    val stageLabel = if (isOcr) "Reading text (OCR)" else "Splitting PDF"
+    val fraction = progress?.fraction
+    Surface(color = MaterialTheme.colorScheme.primaryContainer) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "Step $step of 2 · $stageLabel",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = fraction?.let { "${(it * 100).roundToInt()}%" } ?: "…",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)))
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = progress?.detail ?: "Preparing…",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
 
 @Composable
-private fun AiCleanupDialog(
+private fun ImportCenterPanel(progress: ProgressInfo?, onCancel: () -> Unit) {
+    val stage = progress?.stage ?: PipelineStage.FLATTEN
+    val isOcr = stage == PipelineStage.OCR
+    val fraction = progress?.fraction
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surfaceContainer) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(22.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(64.dp),
+                        strokeWidth = 5.dp,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                    )
+                    Icon(
+                        imageVector = if (isOcr) Icons.Rounded.TextSnippet else Icons.Rounded.PictureAsPdf,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(
+                    text = progress?.title ?: "Working…",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = progress?.detail ?: "Please wait…",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(16.dp))
+                if (fraction != null) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(5.dp)),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(5.dp)),
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = if (progress != null && progress.total > 0) {
+                            "Page ${progress.current} of ${progress.total}"
+                        } else {
+                            "Opening your file…"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Text(
+                        text = if (isOcr) "Stage 2 of 2" else "Stage 1 of 2",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    StagePill(
+                        number = 1,
+                        label = "Split pages",
+                        state = if (isOcr) StagePillState.DONE else StagePillState.ACTIVE,
+                        modifier = Modifier.weight(1f),
+                    )
+                    StagePill(
+                        number = 2,
+                        label = "Read text (OCR)",
+                        state = if (isOcr) StagePillState.ACTIVE else StagePillState.WAITING,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
+                Text(
+                    text = "Every page is rendered at high quality, then read on this device. The status bar above updates as each page finishes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = onCancel,
+            modifier = Modifier.fillMaxWidth().height(50.dp),
+            shape = RoundedCornerShape(14.dp),
+        ) {
+            Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Cancel import")
+        }
+    }
+}
+
+private enum class StagePillState { WAITING, ACTIVE, DONE }
+
+@Composable
+private fun StagePill(
+    number: Int,
+    label: String,
+    state: StagePillState,
+    modifier: Modifier = Modifier,
+) {
+    val container = when (state) {
+        StagePillState.ACTIVE -> MaterialTheme.colorScheme.primary
+        StagePillState.DONE -> MaterialTheme.colorScheme.primaryContainer
+        StagePillState.WAITING -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    val content = when (state) {
+        StagePillState.ACTIVE -> MaterialTheme.colorScheme.onPrimary
+        StagePillState.DONE -> MaterialTheme.colorScheme.onPrimaryContainer
+        StagePillState.WAITING -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(modifier = modifier, shape = RoundedCornerShape(12.dp), color = container) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (state == StagePillState.DONE) {
+                Icon(Icons.Rounded.Check, contentDescription = "Done", tint = content, modifier = Modifier.size(16.dp))
+            } else {
+                Text(
+                    text = number.toString(),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = content,
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (state == StagePillState.ACTIVE) FontWeight.Bold else FontWeight.Normal,
+                color = content,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+private fun UploadEmptyState(
+    dpi: Int,
+    onDpiChange: (Int) -> Unit,
+    onUpload: () -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.primaryContainer) {
+            Icon(
+                imageVector = Icons.Rounded.PictureAsPdf,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.padding(18.dp).size(46.dp),
+            )
+        }
+        Spacer(Modifier.height(18.dp))
+        Text(
+            text = "Upload a PDF to start",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "PDFixer splits the file into pages, reads the text on this device, and loads it into the editor for you.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.widthIn(max = 420.dp),
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = onUpload,
+            modifier = Modifier.fillMaxWidth().widthIn(max = 380.dp).heightIn(min = 60.dp),
+            shape = RoundedCornerShape(18.dp),
+            contentPadding = PaddingValues(horizontal = 28.dp, vertical = 14.dp),
+        ) {
+            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("Upload PDF", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(22.dp))
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.widthIn(max = 420.dp).fillMaxWidth(),
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "OCR quality",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    val options = listOf(200 to "Fast", 250 to "Balanced", 300 to "Sharp")
+                    for ((value, label) in options) {
+                        FilterChip(
+                            selected = dpi == value,
+                            onClick = { onDpiChange(value) },
+                            label = { Text("$label · $value DPI") },
+                        )
+                    }
+                }
+                Text(
+                    text = "Sharp reads small print best and uses more memory on large PDFs. You can change this before you upload.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.widthIn(max = 420.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Splitting and OCR run on this device. Nothing is uploaded unless you use Fix with AI, and then only to the provider you set.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Editor and bottom toolbar
+// -------------------------------------------------------------------------
+
+@Composable
+private fun SpellcheckBar(count: Int, onDisable: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Spellcheck,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = when (count) {
+                    0 -> "Spellcheck is on · no suspect words"
+                    1 -> "Spellcheck is on · 1 suspect word underlined"
+                    else -> "Spellcheck is on · $count suspect words underlined"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = "Turn off",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable(onClick = onDisable).padding(4.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun EditorPane(state: UiState, viewModel: MainViewModel) {
+    val suspects by produceState(
+        initialValue = emptyList<SuspectSpan>(),
+        key1 = state.editorText,
+        key2 = state.spellcheckEnabled,
+    ) {
+        if (!state.spellcheckEnabled) {
+            value = emptyList()
+            return@produceState
+        }
+        delay(300)
+        val text = state.editorText
+        value = withContext(Dispatchers.Default) {
+            runCatching { Spellchecker.default().suspects(text) }.getOrDefault(emptyList())
+        }
+    }
+    val matchRanges by produceState(
+        initialValue = emptyList<IntRange>(),
+        key1 = state.editorText,
+        key2 = state.findOptions,
+        key3 = state.findOpen,
+    ) {
+        if (!state.findOpen || state.findOptions.find.isEmpty() || state.findError != null) {
+            value = emptyList()
+            return@produceState
+        }
+        val text = state.editorText
+        val options = state.findOptions
+        value = withContext(Dispatchers.Default) {
+            runCatching {
+                val regex = FindReplaceEngine.compile(options)
+                regex.findAll(text).take(MAX_FIND_HIGHLIGHTS).map { it.range }.toList()
+            }.getOrDefault(emptyList())
+        }
+    }
+    val spellColor = MaterialTheme.colorScheme.error
+    val matchColor = MaterialTheme.colorScheme.primaryContainer
+    val transformation: VisualTransformation = remember(
+        state.spellcheckEnabled,
+        suspects,
+        matchRanges,
+        spellColor,
+        matchColor,
+    ) {
+        if (suspects.isEmpty() && matchRanges.isEmpty()) {
+            VisualTransformation.None
+        } else {
+            HighlightTransformation(
+                suspectColor = spellColor,
+                suspects = suspects,
+                matchBackground = matchColor,
+                matchRanges = matchRanges,
+            )
+        }
+    }
+    Surface(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp),
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        BasicTextField(
+            value = state.editorText,
+            onValueChange = viewModel::onEditorTextChange,
+            readOnly = state.aiRunning,
+            modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp, vertical = 12.dp),
+            textStyle = TextStyle(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 15.sp,
+                lineHeight = 23.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+            ),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+            visualTransformation = transformation,
+        )
+    }
+}
+
+private const val MAX_FIND_HIGHLIGHTS = 2000
+
+private class HighlightTransformation(
+    private val suspectColor: Color,
+    private val suspects: List<SuspectSpan>,
+    private val matchBackground: Color,
+    private val matchRanges: List<IntRange>,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val builder = AnnotatedString.Builder(text)
+        val length = text.length
+        for (range in matchRanges) {
+            if (range.first >= 0 && range.last < length && range.first <= range.last) {
+                builder.addStyle(SpanStyle(background = matchBackground), range.first, range.last + 1)
+            }
+        }
+        for (span in suspects) {
+            if (span.start >= 0 && span.end <= length && span.start < span.end) {
+                builder.addStyle(
+                    SpanStyle(
+                        color = suspectColor,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = FontWeight.Medium,
+                    ),
+                    span.start,
+                    span.end,
+                )
+            }
+        }
+        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+    }
+}
+
+@Composable
+private fun EditorBottomBar(
     state: UiState,
     viewModel: MainViewModel,
-    onDismiss: () -> Unit,
-    onOpenSettings: () -> Unit,
-    onOpenPhotoDescribe: () -> Unit,
+    onFind: () -> Unit,
+    onTools: () -> Unit,
 ) {
-    val busy = state.aiBusyLabel != null
-    val hasKey = state.aiSettings.hasKey
-    val canRun = hasKey && !busy
-    val modelInfo = remember(state.aiModels, state.aiSettings.model) {
-        state.aiModels.firstOrNull { it.id.equals(state.aiSettings.model, ignoreCase = true) }
+    Surface(
+        tonalElevation = 3.dp,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+        ) {
+            state.aiStatus?.let { status ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = viewModel::stopAi) { Text("Stop") }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ToolbarItem(
+                    icon = Icons.Rounded.Undo,
+                    label = "Undo",
+                    enabled = state.canUndo && !state.aiRunning,
+                    onClick = viewModel::undo,
+                )
+                ToolbarItem(
+                    icon = Icons.Rounded.Redo,
+                    label = "Redo",
+                    enabled = state.canRedo && !state.aiRunning,
+                    onClick = viewModel::redo,
+                )
+                ToolbarItem(
+                    icon = Icons.Rounded.Search,
+                    label = "Find",
+                    enabled = !state.aiRunning,
+                    active = state.findOpen,
+                    onClick = onFind,
+                )
+                ToolbarItem(
+                    icon = Icons.Rounded.Spellcheck,
+                    label = "Spell",
+                    enabled = !state.aiRunning,
+                    active = state.spellcheckEnabled,
+                    onClick = viewModel::toggleSpellcheck,
+                )
+                ToolbarItem(
+                    icon = Icons.Rounded.SpaceBar,
+                    label = "Spaces",
+                    enabled = !state.aiRunning,
+                    onClick = viewModel::removeExtraSpaces,
+                )
+                ToolbarItem(
+                    icon = Icons.Rounded.Build,
+                    label = "Tools",
+                    enabled = !state.aiRunning,
+                    onClick = onTools,
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Button(
+                    onClick = viewModel::openAiChat,
+                    enabled = !state.aiRunning,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Fix with AI")
+                }
+                FilledTonalButton(
+                    onClick = viewModel::openBoxPreview,
+                    enabled = !state.aiRunning && !state.hasBusyExport,
+                    modifier = Modifier.weight(1f).height(50.dp),
+                    shape = RoundedCornerShape(14.dp),
+                ) {
+                    Icon(Icons.Rounded.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Preview & Export")
+                }
+            }
+        }
     }
-    val imageSupport = remember(modelInfo, state.aiSettings.model) {
-        AiModelCatalog.supportsImages(state.aiSettings.model, modelInfo)
-    }
-    val imageBlocked = imageSupport == false
+}
 
+@Composable
+private fun ToolbarItem(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val tint = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f)
+        active -> MaterialTheme.colorScheme.primary
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 5.dp, vertical = 4.dp)
+            .widthIn(min = 46.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(22.dp),
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+        )
+    }
+}
+
+// -------------------------------------------------------------------------
+// Find & replace and text tools
+// -------------------------------------------------------------------------
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun FindReplaceDialog(state: UiState, viewModel: MainViewModel, onDismiss: () -> Unit) {
+    val options = state.findOptions
     AppDialog(
         onDismissRequest = onDismiss,
-        canDismiss = !busy,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Rounded.Search, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
-                Text("AI Cleanup")
+                Text("Find & replace")
             }
         },
         dismissButton = {
-            if (!busy) {
-                TextButton(onClick = onOpenSettings) {
-                    Text(if (hasKey) "AI settings" else "Add AI key")
-                }
-            }
+            TextButton(onClick = onDismiss) { Text("Close") }
         },
         confirmButton = {
-            if (busy) {
-                TextButton(onClick = viewModel::cancelAiFix) { Text("Cancel") }
-            } else {
-                TextButton(onClick = onDismiss) { Text("Close") }
+            Button(
+                onClick = { viewModel.replaceAllInEditor() },
+                enabled = options.find.isNotEmpty() && state.findError == null && state.findMatchCount > 0,
+            ) {
+                Text("Replace all")
             }
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                text = "Pick a fix. Each card says what goes to your AI provider. You always see a before/after preview before anything changes.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(14.dp),
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
-                    Text(
-                        text = if (hasKey) {
-                            "Provider: ${state.aiSettings.providerName} · ${state.aiSettings.model}"
-                        } else {
-                            "No AI key saved yet"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                    Text(
-                        text = if (hasKey) {
-                            "Only what a card lists is sent to this provider. Nothing is sent to PDFixer."
-                        } else {
-                            "Add your key in AI settings to use these fixes. Manual editing and export work without AI."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    )
-                }
-            }
-
-            CleanupSectionLabel("Clean OCR text with page images")
-            Text(
-                text = "Each page's image and its OCR text are sent to the provider together. The model reads the page image to correct misread words, names, and numbers.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            if (hasKey && imageBlocked) {
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text(
-                        text = "${state.aiSettings.model} is a text-only model. Pick a vision model in AI settings to use page-image cleanup.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                    )
-                }
-            }
-            for (preset in AiCleanupPresets.imagePresets) {
-                AiPresetCard(
-                    title = preset.title,
-                    description = preset.description,
-                    tag = "Sends page image + text",
-                    icon = Icons.Rounded.Image,
-                    enabled = canRun && !imageBlocked,
-                    disabledNote = if (hasKey && imageBlocked) "Needs a vision model" else null,
-                    onClick = { viewModel.startAiCleanupWithImages(preset) },
-                )
-            }
-
-            CleanupSectionLabel("Fix all page text")
-            Text(
-                text = "Only the document text is sent. The whole document goes in one request when it fits the selected model.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            for (preset in AiCleanupPresets.textPresets) {
-                AiPresetCard(
-                    title = preset.title,
-                    description = preset.description,
-                    tag = "Sends text only",
-                    icon = Icons.Rounded.TextSnippet,
-                    enabled = canRun,
-                    onClick = { viewModel.startAiFix(preset.instruction) },
-                )
-            }
-
-            CleanupSectionLabel("Photo & diagram pages")
-            AiPresetCard(
-                title = "Describe photo pages",
-                description = "Pick pages with photos, diagrams, or little text. Only the chosen page images are sent, and the description is added as invisible searchable text.",
-                tag = "Sends page images",
-                icon = Icons.Rounded.AutoFixHigh,
-                enabled = canRun,
-                onClick = onOpenPhotoDescribe,
-            )
-
-            if (busy) {
-                Surface(
-                    color = MaterialTheme.colorScheme.secondaryContainer,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = state.aiBusyLabel ?: "Working…",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                        )
-                    }
-                }
-            }
-            state.aiFixError?.let { error ->
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text(
-                        text = error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                    )
-                }
-            }
-
-            CleanupSectionLabel("Custom instruction (text only)")
             OutlinedTextField(
-                value = state.aiFixInstruction,
-                onValueChange = viewModel::updateAiFixInstruction,
-                enabled = !busy,
+                value = options.find,
+                onValueChange = { value -> viewModel.updateFindOptions { it.copy(find = value) } },
+                label = { Text("Find") },
+                singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
-                label = { Text("What should the AI fix?") },
-                placeholder = { Text("Example: Join line numbers with their text. Keep all paragraph breaks.") },
-                minLines = 3,
-                maxLines = 6,
             )
-            Button(
-                onClick = viewModel::startAiFix,
-                enabled = canRun && state.aiFixInstruction.isNotBlank() && state.pages.isNotEmpty(),
+            OutlinedTextField(
+                value = options.replaceWith,
+                onValueChange = { value -> viewModel.updateFindOptions { it.copy(replaceWith = value) } },
+                label = { Text("Replace with") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                FilterChip(
+                    selected = options.matchCase,
+                    onClick = { viewModel.updateFindOptions { it.copy(matchCase = !it.matchCase) } },
+                    label = { Text("Match case") },
+                )
+                FilterChip(
+                    selected = options.wholeWord,
+                    onClick = { viewModel.updateFindOptions { it.copy(wholeWord = !it.wholeWord) } },
+                    label = { Text("Whole word") },
+                )
+                FilterChip(
+                    selected = options.regex,
+                    onClick = { viewModel.updateFindOptions { it.copy(regex = !it.regex) } },
+                    label = { Text("Regex") },
+                )
+            }
+            state.findError?.let { error ->
+                Text(
+                    text = "Pattern error: $error",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            if (state.findError == null) {
+                val message = when {
+                    options.find.isEmpty() -> "Type text to find. Matches are highlighted in the editor."
+                    state.findMatchCount == 0 -> "No matches."
+                    state.findMatchCount == 1 -> "1 match highlighted in the editor."
+                    else -> "${state.findMatchCount} matches highlighted in the editor."
+                }
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.findMatchCount == 0 && options.find.isNotEmpty()) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            OutlinedButton(
+                onClick = { viewModel.replaceFirstInEditor() },
+                enabled = state.findMatchCount > 0,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(if (busy) "Fixing…" else "Run custom text fix")
+                Text("Replace first match")
             }
-            Spacer(Modifier.height(4.dp))
         }
     }
 }
 
 @Composable
-private fun CleanupSectionLabel(text: String) {
-    Text(
-        text = text,
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(top = 6.dp),
-    )
+private fun EditorToolsDialog(onDismiss: () -> Unit, onPick: (TextTool) -> Unit) {
+    AppDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Build, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("Text tools")
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "Built-in tools run on this device. Each change can be undone and does not need AI.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            ToolRow(
+                icon = Icons.Rounded.SpaceBar,
+                title = "Remove extra spaces",
+                description = "Collapse repeated spaces, trim lines, and limit blank lines.",
+                onClick = { onPick(TextTool.EXTRA_SPACES) },
+            )
+            ToolRow(
+                icon = Icons.Rounded.Link,
+                title = "Join line-break hyphens",
+                description = "Join words split at a line end, such as \"docu-\" and \"ment\".",
+                onClick = { onPick(TextTool.JOIN_HYPHENS) },
+            )
+            ToolRow(
+                icon = Icons.Rounded.CleaningServices,
+                title = "Fix ligatures & encoding",
+                description = "Repair ﬁ/ﬂ ligatures, broken accents, and odd spaces.",
+                onClick = { onPick(TextTool.FIX_LIGATURES) },
+            )
+            ToolRow(
+                icon = Icons.Rounded.DeleteSweep,
+                title = "Remove empty lines",
+                description = "Delete blank lines and keep every text line and page marker.",
+                onClick = { onPick(TextTool.REMOVE_BLANK_LINES) },
+            )
+        }
+    }
 }
 
 @Composable
-private fun AiPresetCard(
-    title: String,
-    description: String,
-    tag: String,
-    icon: ImageVector,
-    enabled: Boolean,
-    disabledNote: String? = null,
-    onClick: () -> Unit,
-) {
+private fun ToolRow(icon: ImageVector, title: String, description: String, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth(),
     ) {
@@ -671,310 +1207,70 @@ private fun AiPresetCard(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+            Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.primaryContainer) {
                 Icon(
                     imageVector = icon,
                     contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
                     modifier = Modifier.padding(8.dp).size(20.dp),
                 )
             }
             Spacer(Modifier.width(10.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(2.dp))
+                Text(text = title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                 Text(
                     text = description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SourceTag(tag)
-                    if (disabledNote != null) {
-                        Text(
-                            text = disabledNote,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
             }
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
     }
 }
 
-@Composable
-private fun DescribePhotosDialog(
-    state: UiState,
-    viewModel: MainViewModel,
-    onDismiss: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val busy = state.aiBusyLabel != null
-    val hasKey = state.aiSettings.hasKey
-    val photoLike = remember(state.pages) {
-        state.pages.filter { com.pdfixer.app.engine.PhotoDescriptions.looksLikePhotoPage(it) }.map { it.index }.toSet()
-    }
-    val snippets = remember(state.pages) {
-        state.pages.associate { page ->
-            page.index to page.text().replace(Regex("\\s+"), " ").trim()
-        }
-    }
-    var selected by remember(state.pages) { mutableStateOf(photoLike) }
-    var instruction by remember { mutableStateOf(com.pdfixer.app.engine.PhotoDescriptions.DEFAULT_PROMPT) }
+// -------------------------------------------------------------------------
+// Export dialogs
+// -------------------------------------------------------------------------
 
+@Composable
+internal fun ExportOptionsDialog(onDismiss: () -> Unit, onPick: (ExportFormat) -> Unit) {
     AppDialog(
         onDismissRequest = onDismiss,
-        canDismiss = !busy,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Icon(Icons.Rounded.FileDownload, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                 Spacer(Modifier.width(8.dp))
-                Text("Describe photo pages")
+                Text("Export options")
             }
         },
-        dismissButton = {
-            if (busy) {
-                TextButton(onClick = viewModel::cancelAiFix) { Text("Cancel") }
-            } else {
-                TextButton(onClick = onDismiss) { Text("Close") }
-            }
-        },
-        confirmButton = {
-            if (hasKey) {
-                Button(
-                    onClick = { viewModel.startPhotoDescribe(selected.toList(), instruction) },
-                    enabled = !busy && selected.isNotEmpty() && instruction.isNotBlank() && state.pages.isNotEmpty(),
-                ) {
-                    Text(if (busy) "Describing…" else "Describe selected")
-                }
-            } else {
-                Button(onClick = onOpenSettings) { Text("Open AI settings") }
-            }
-        },
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(
-                text = "Send page images to your AI provider and ask for a detailed description. The description is added as invisible searchable text over the page image. The image itself does not change.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            OutlinedTextField(
-                value = instruction,
-                onValueChange = { instruction = it },
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("What should the AI describe?") },
-                minLines = 3,
-                maxLines = 6,
-            )
-            Text(
-                text = if (photoLike.isEmpty()) {
-                    "No mostly-empty pages found. Pick the pages to describe:"
-                } else {
-                    "Pages with little or no text are selected. Pick any page:"
-                },
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-            )
-            for (page in state.pages) {
-                val checked = page.index in selected
-                val snippet = snippets[page.index].orEmpty()
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = !busy) {
-                            selected = if (checked) selected - page.index else selected + page.index
-                        }
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Checkbox(
-                        checked = checked,
-                        onCheckedChange = { nowChecked ->
-                            selected = if (nowChecked) selected + page.index else selected - page.index
-                        },
-                        enabled = !busy,
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Page ${page.index}" + if (page.index in photoLike) " · photo / diagram" else "",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = if (snippet.isEmpty()) {
-                                "No OCR text"
-                            } else {
-                                snippet.take(90) + if (snippet.length > 90) "…" else ""
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-            Surface(
-                color = MaterialTheme.colorScheme.secondaryContainer,
-                shape = RoundedCornerShape(14.dp),
-            ) {
-                Text(
-                    text = if (hasKey) {
-                        "Provider: ${state.aiSettings.providerName} · ${state.aiSettings.model}. Requires a model that can read images. Only the selected page images go to this provider."
-                    } else {
-                        "No AI key saved yet. Add an AI key in AI settings first."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                )
-            }
-            if (busy) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = state.aiBusyLabel ?: "Working…",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-            state.photoDescribeError?.let { error ->
-                Surface(
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    shape = RoundedCornerShape(12.dp),
-                ) {
-                    Text(
-                        text = error,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-        }
-    }
-}
-
-@Composable
-private fun PageImageDialog(pages: List<PdfPage>, startPage: PdfPage?, onDismiss: () -> Unit) {
-    if (pages.isEmpty()) return
-    BackHandler { onDismiss() }
-    var index by remember {
-        mutableStateOf(
-            (startPage?.let { p -> pages.indexOfFirst { it.index == p.index } } ?: 0)
-                .coerceIn(0, pages.lastIndex),
-        )
-    }
-    val page = pages[index]
-    val bitmap = rememberPageBitmap(page.imagePath, maxDimension = 2600)
-
-    Surface(modifier = Modifier.fillMaxSize(), color = Color.Black) {
-        Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "Page ${page.index} image",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(8.dp),
-                )
-            } else {
-                CircularProgressIndicator(
-                    modifier = Modifier.align(Alignment.Center).size(36.dp),
-                    color = Color.White,
-                )
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
-            ) {
-                Surface(shape = CircleShape, color = Color.Black.copy(alpha = 0.6f)) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Close page image",
-                        tint = Color.White,
-                        modifier = Modifier.padding(8.dp),
-                    )
-                }
-            }
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .background(Color.Black.copy(alpha = 0.55f))
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconButton(onClick = { if (index > 0) index -= 1 }, enabled = index > 0) {
-                    Icon(Icons.Rounded.KeyboardArrowLeft, contentDescription = "Previous page", tint = Color.White)
-                }
-                Text(
-                    text = "Page ${page.index} of ${pages.size}",
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(onClick = { if (index < pages.lastIndex) index += 1 }, enabled = index < pages.lastIndex) {
-                    Icon(Icons.Rounded.KeyboardArrowRight, contentDescription = "Next page", tint = Color.White)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun DocumentExportDialog(onDismiss: () -> Unit, onPick: (ExportFormat) -> Unit) {
-    AppDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Export a new file") },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "PDFixer creates a new file in the folder you choose. Your original PDF and current draft are not changed.",
+                text = "PDFixer creates a new file. Your original PDF and current draft are not changed.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            DocumentExportChoice(
+            ExportChoice(
                 icon = Icons.Rounded.PictureAsPdf,
-                title = "New searchable PDF",
-                description = "Flattened page images plus invisible text you can search, select, and copy.",
+                title = "Searchable PDF with corrected text",
+                description = "Page images plus the corrected text placed in the boxes you checked. Search, copy, highlight, and redact in any PDF viewer.",
                 primary = true,
                 onClick = { onPick(ExportFormat.PDF) },
             )
-            DocumentExportChoice(
+            ExportChoice(
                 icon = Icons.Rounded.TextSnippet,
                 title = "Plain text (.txt)",
-                description = "Cleaned text only. A form-feed character separates pages.",
+                description = "Corrected text only. A form-feed character separates pages.",
                 primary = false,
                 onClick = { onPick(ExportFormat.TXT) },
             )
-            DocumentExportChoice(
+            ExportChoice(
                 icon = Icons.Rounded.Description,
                 title = "Markdown (.md)",
-                description = "Cleaned text with a heading for each page. Good for notes and Markdown apps.",
+                description = "Corrected text with a heading for each page. Good for notes and Markdown apps.",
                 primary = false,
                 onClick = { onPick(ExportFormat.MD) },
             )
@@ -983,20 +1279,20 @@ private fun DocumentExportDialog(onDismiss: () -> Unit, onPick: (ExportFormat) -
 }
 
 @Composable
-private fun DocumentExportChoice(
+private fun ExportChoice(
     icon: ImageVector,
     title: String,
     description: String,
     primary: Boolean,
     onClick: () -> Unit,
 ) {
-    val container = if (primary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface
+    val container = if (primary) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow
     val content = if (primary) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
     Surface(
         onClick = onClick,
         shape = RoundedCornerShape(14.dp),
         color = container,
-        tonalElevation = if (primary) 0.dp else 1.dp,
+        border = if (primary) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(12.dp),
@@ -1017,7 +1313,7 @@ private fun DocumentExportChoice(
 }
 
 @Composable
-private fun DocumentExportProgressDialog(progress: ProgressInfo, onCancel: () -> Unit) {
+private fun ExportProgressDialog(progress: ProgressInfo, onCancel: () -> Unit) {
     AppDialog(
         onDismissRequest = { },
         canDismiss = false,
@@ -1043,11 +1339,11 @@ private fun DocumentExportProgressDialog(progress: ProgressInfo, onCancel: () ->
             Spacer(Modifier.height(14.dp))
             LinearProgressIndicator(
                 progress = { progress.fraction ?: 0f },
-                modifier = Modifier.fillMaxWidth().height(8.dp),
+                modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(5.dp)),
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Stage: ${com.pdfixer.app.domain.model.PipelineStage.EXPORT.title}. Page ${progress.current} of ${progress.total}.",
+                text = "Page ${progress.current} of ${progress.total} · ${progress.fraction?.let { "${(it * 100).roundToInt()}%" } ?: "working"}",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary,
             )

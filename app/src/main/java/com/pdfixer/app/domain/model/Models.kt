@@ -52,8 +52,9 @@ data class OcrLine(
  *
  * [imagePath] points to the flattened page image in app-private storage.
  * [widthPt] and [heightPt] are the PDF page dimensions in points.
- * [layoutFallback] means line positions are no longer reliable (lines were merged
- * or split heavily). The exporter then lays the text in a clean single column.
+ * [layoutFallback] means the original line positions are no longer reliable
+ * (lines were merged or split heavily). Lines normally get new auto-placed
+ * boxes; if the boxes are unusable, the exporter lays text in a clean column.
  */
 data class PdfPage(
     val index: Int,
@@ -222,6 +223,49 @@ data class AiModelInfo(
     val supportsImage: Boolean? = null,
 )
 
+enum class ThemeMode { SYSTEM, LIGHT, DARK }
+
+/** The app's built-in text tools. They run offline and can be undone. */
+enum class TextTool(val title: String) {
+    EXTRA_SPACES("Remove extra spaces"),
+    JOIN_HYPHENS("Join line-break hyphens"),
+    FIX_LIGATURES("Fix ligatures & encoding"),
+    REMOVE_BLANK_LINES("Remove empty lines"),
+}
+
+/** One request-sized part of an AI fix. Parts always follow whole page sections. */
+data class AiChunk(
+    val id: Int,
+    val startSection: Int,
+    val endSection: Int,
+    val depth: Int = 0,
+    val originalText: String,
+    val text: String = "",
+    val status: ChunkStatus = ChunkStatus.PENDING,
+    val error: String? = null,
+)
+
+enum class ChunkStatus { PENDING, DONE }
+
+enum class SessionStatus { RUNNING, PAUSED, FAILED, COMPLETED }
+
+/**
+ * State of one "Fix with AI" session. Completed parts stay in the editor and
+ * are never sent again. A retry sends only the parts that are still pending.
+ */
+data class AiSession(
+    val id: String,
+    val instruction: String,
+    val chunks: List<AiChunk>,
+    val status: SessionStatus = SessionStatus.PAUSED,
+    val model: String = "",
+    val messageId: Long = 0L,
+    val error: String? = null,
+) {
+    val completedCount: Int get() = chunks.count { it.status == ChunkStatus.DONE }
+    val pendingCount: Int get() = chunks.count { it.status == ChunkStatus.PENDING }
+}
+
 /** Saved to disk for draft recovery. */
 data class ProjectDraft(
     val version: Int = DRAFT_VERSION,
@@ -229,10 +273,12 @@ data class ProjectDraft(
     val dpi: Int,
     val pages: List<PdfPage>,
     val currentPageIndex: Int = 0,
+    val editorText: String = "",
+    val aiSession: AiSession? = null,
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
     companion object {
-        const val DRAFT_VERSION = 1
+        const val DRAFT_VERSION = 2
     }
 }
 

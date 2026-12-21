@@ -7,6 +7,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import com.pdfixer.app.domain.model.CoordinateMapper
+import com.pdfixer.app.ocr.OcrImageOps
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.File
@@ -106,6 +107,11 @@ class PdfFlattener(private val contentResolver: ContentResolver) {
                     try {
                         bitmap.eraseColor(Color.WHITE)
                         page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        if (OcrImageOps.isMostlyBlank(bitmap)) {
+                            // Some pages render empty in display mode. Print mode is a safe second try.
+                            bitmap.eraseColor(Color.WHITE)
+                            page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_PRINT)
+                        }
                         currentCoroutineContext().ensureActive()
                         val file = File(outputDir, String.format(Locale.US, "page_%03d.jpg", index + 1))
                         FileOutputStream(file).use { out ->

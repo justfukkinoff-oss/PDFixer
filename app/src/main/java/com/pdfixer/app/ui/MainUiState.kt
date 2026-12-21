@@ -1,54 +1,72 @@
 package com.pdfixer.app.ui
 
 import com.pdfixer.app.domain.model.AiModelInfo
+import com.pdfixer.app.domain.model.AiSession
 import com.pdfixer.app.domain.model.AiSettings
-import com.pdfixer.app.domain.model.PendingPreview
+import com.pdfixer.app.domain.model.ChunkStatus
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.ProgressInfo
-import com.pdfixer.app.domain.model.SavedRule
-import com.pdfixer.app.domain.model.SelectionInfo
+import com.pdfixer.app.domain.model.ThemeMode
 import com.pdfixer.app.engine.FindOptions
 
-enum class AppScreen { HOME, PROCESSING, EDITOR }
+enum class ChatRole { USER, ASSISTANT }
 
-/** Single immutable UI state collected by Compose. Transient dialog input stays local in Compose. */
+/** One bubble in the "Fix with AI" chat. */
+data class AiChatMessage(
+    val id: Long,
+    val role: ChatRole,
+    val text: String = "",
+    /** Tail of the model's text reply, for the chat bubble while it streams. */
+    val streamingText: String = "",
+    /** Accumulated thinking text when the model reports it. */
+    val thinking: String = "",
+    val isStreaming: Boolean = false,
+    val isError: Boolean = false,
+    val error: String? = null,
+    val progressLabel: String? = null,
+    val canRetry: Boolean = false,
+    val completedChunks: Int = 0,
+    val totalChunks: Int = 0,
+)
+
+/** Single immutable UI state collected by Compose. Transient input stays local in Compose. */
 data class UiState(
     val initializing: Boolean = true,
-    val screen: AppScreen = AppScreen.HOME,
-    val dpi: Int = 250,
+    val themeMode: ThemeMode = ThemeMode.DARK,
+    val dpi: Int = 300,
     val documentName: String = "",
     val pages: List<PdfPage> = emptyList(),
-    val currentPageIndex: Int = 0,
-    val rules: List<SavedRule> = emptyList(),
-    val draftRecovered: Boolean = false,
+    val editorText: String = "",
+    val importing: Boolean = false,
     val processing: ProgressInfo? = null,
-    val exportProgress: ProgressInfo? = null,
+    val draftRecovered: Boolean = false,
     val message: String? = null,
     val messageId: Long = 0L,
-    val selection: SelectionInfo? = null,
-    val selectionClearTick: Long = 0L,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
     val spellcheckEnabled: Boolean = false,
-    val aiSettings: AiSettings = AiSettings(),
-    val aiBusyLabel: String? = null,
-    val pendingPreview: PendingPreview? = null,
+    val spellcheckCount: Int = 0,
+    val findOpen: Boolean = false,
     val findOptions: FindOptions = FindOptions(),
-    val nlInstruction: String = "",
-    val nlError: String? = null,
-    val nlSuggestions: List<String> = emptyList(),
-    val editorText: String = "",
-    val aiFixInstruction: String = "",
-    val aiFixError: String? = null,
-    val photoDescribeError: String? = null,
-    val aiTesting: Boolean = false,
-    val aiTestStatus: String? = null,
+    val findMatchCount: Int = 0,
+    val findError: String? = null,
+    val aiSettings: AiSettings = AiSettings(),
     val aiModels: List<AiModelInfo> = emptyList(),
     val aiModelsLoading: Boolean = false,
     val aiModelsError: String? = null,
     val aiModelsEndpoint: String = "",
-    val canUndo: Boolean = false,
-    val canRedo: Boolean = false,
+    val aiTesting: Boolean = false,
+    val aiTestStatus: String? = null,
+    val aiChatOpen: Boolean = false,
+    val aiMessages: List<AiChatMessage> = emptyList(),
+    val aiSession: AiSession? = null,
+    val aiRunning: Boolean = false,
+    val aiStatus: String? = null,
+    val boxPreviewOpen: Boolean = false,
+    val exportProgress: ProgressInfo? = null,
 ) {
-    val currentPage: PdfPage? get() = pages.getOrNull(currentPageIndex)
-    val enabledRuleCount: Int get() = rules.count { it.enabled }
+    val hasDocument: Boolean get() = pages.isNotEmpty()
     val hasBusyExport: Boolean get() = exportProgress != null
+    val pendingAiParts: Int get() = aiSession?.chunks?.count { it.status != ChunkStatus.DONE } ?: 0
+    val totalAiParts: Int get() = aiSession?.chunks?.size ?: 0
 }

@@ -57,6 +57,7 @@ class DraftStore(context: Context) {
             .getOrNull() ?: return null
         if (draft.version != ProjectDraft.DRAFT_VERSION) return null
         if (draft.pages.isEmpty()) return null
+        if (draft.pages.isEmpty()) return null
         if (draft.pages.any { !File(it.imagePath).exists() }) return null
         return draft
     }

@@ -45,6 +45,12 @@ import kotlin.coroutines.resumeWithException
  * long reply does not hit a read timeout. If a provider ignores streaming and
  * replies with plain JSON, that reply is accepted too.
  */
+/** Accumulated streaming answer and thinking text from one AI reply. */
+data class AiStreamUpdate(
+    val content: String = "",
+    val thinking: String = "",
+)
+
 interface AiService {
     /** Loads the model list from the provider's /models endpoint. */
     suspend fun listModels(endpoint: String, apiKey: String): List<AiModelInfo>
@@ -83,6 +89,7 @@ interface AiService {
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit = {},
+        onStream: (AiStreamUpdate) -> Unit = {},
     ): String
 
     /** Sends one page image to a vision-capable model and returns a detailed description. */
@@ -218,6 +225,7 @@ class OpenAiCompatibleAiService(
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
     ): String {
         val userText = buildString {
             append("What to fix: ").append(instruction.trim()).append("\n\n")
@@ -231,6 +239,7 @@ class OpenAiCompatibleAiService(
             userText = userText,
             images = emptyList(),
             onProgress = onProgress,
+            onStream = onStream,
         )
     }
 
@@ -277,6 +286,7 @@ class OpenAiCompatibleAiService(
         images: List<ByteArray>,
         quick: Boolean = false,
         onProgress: (Int) -> Unit = {},
+        onStream: (AiStreamUpdate) -> Unit = {},
     ): String {
         val key = apiKey.trim()
         if (key.isEmpty()) throw AiException("No AI key is saved. Add one in AI settings first.")
@@ -315,7 +325,7 @@ class OpenAiCompatibleAiService(
             val baseClient = if (fallbackUsed) fallbackClient else client
             val httpClient = if (quick) quickClient(baseClient) else baseClient
             try {
-                val result = streamOrRead(httpClient, request, onProgress)
+                val result = streamOrRead(httpClient, request, onProgress, onStream)
                 return finalizeReply(result)
             } catch (ce: CancellationException) {
                 throw ce
@@ -378,14 +388,15 @@ class OpenAiCompatibleAiService(
 
     private fun finalizeReply(result: ChatResult): String {
         val text = result.text
-        when (result.finishReason?.lowercase()) {
-            "length", "max_tokens", "max_output_tokens" -> {
-                if (text.isNotBlank()) {
-                    throw AiTruncatedException("The AI reply stopped at the model's output limit before it finished.")
-                }
-                throw AiException("The AI used its whole reply limit before writing an answer. Pick a faster model or a model with a larger output limit.")
+        val reason = result.finishReason?.trim()?.lowercase()
+        if (reason in TRUNCATED_FINISH_REASONS) {
+            if (text.isNotBlank()) {
+                throw AiTruncatedException("The AI reply stopped at the model's output limit before it finished.")
             }
-            "content_filter" -> throw AiException("The AI provider blocked this reply with a content filter.")
+            throw AiException("The AI used its whole reply limit before writing an answer. Pick a faster model or a model with a larger output limit.")
+        }
+        if (reason in BLOCKED_FINISH_REASONS) {
+            throw AiException("The AI provider blocked this reply ($reason).")
         }
         if (text.isBlank()) throw AiException("The AI returned an empty answer. Try again.")
         return text.trim()
@@ -536,6 +547,7 @@ class OpenAiCompatibleAiService(
         httpClient: OkHttpClient,
         request: Request,
         onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
     ): ChatResult = suspendCancellableCoroutine { continuation ->
         val call = httpClient.newCall(request)
         continuation.invokeOnCancellation { call.cancel() }
@@ -563,14 +575,14 @@ class OpenAiCompatibleAiService(
                         }
                         val contentType = result.header("Content-Type").orEmpty().lowercase()
                         val parsed = if (contentType.contains("event-stream") || contentType.contains("stream")) {
-                            readEventStream(result, onProgress) { continuation.isActive }
+                            readEventStream(result, onProgress, onStream) { continuation.isActive }
                         } else {
                             val body = result.body?.string().orEmpty()
                             if (!continuation.isActive) return
                             if (body.trimStart().startsWith("data:")) {
-                                parseEventPlayback(body, onProgress)
+                                parseEventPlayback(body, onProgress, onStream)
                             } else {
-                                parseJsonReply(body, onProgress)
+                                parseJsonReply(body, onProgress, onStream)
                             }
                         }
                         if (continuation.isActive) continuation.resume(parsed)
@@ -605,10 +617,12 @@ class OpenAiCompatibleAiService(
     private fun readEventStream(
         response: Response,
         onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
         isActive: () -> Boolean,
     ): ChatResult {
         val source = response.body?.source() ?: throw AiException("The AI service returned no reply body.")
         val text = StringBuilder()
+        val thinking = StringBuilder()
         var finishReason: String? = null
         var sawDone = false
         var errorMessage: String? = null
@@ -617,14 +631,15 @@ class OpenAiCompatibleAiService(
         var lastReportAt = 0L
 
         fun report(force: Boolean = false) {
-            val chars = text.length
+            val chars = text.length + thinking.length
             val now = System.currentTimeMillis()
             if (chars == 0) return
-            if (!force && chars - lastReportedChars < 200 && now - lastReportAt < 600) return
+            if (!force && chars - lastReportedChars < 120 && now - lastReportAt < 150) return
             if (!force && chars == lastReportedChars) return
             lastReportedChars = chars
             lastReportAt = now
-            onProgress(chars)
+            onProgress(text.length)
+            onStream(AiStreamUpdate(text.toString(), thinking.toString()))
         }
 
         fun handlePayload(payload: String) {
@@ -644,8 +659,12 @@ class OpenAiCompatibleAiService(
             if (choices != null && choices.size() > 0) {
                 val choice = choices[0] as? JsonObject ?: return
                 val delta = (choice.get("delta") as? JsonObject) ?: (choice.get("message") as? JsonObject)
-                val piece = extractTextContent(delta?.get("content"))
-                if (piece.isNotEmpty()) text.append(piece)
+                if (delta != null) {
+                    val piece = extractTextContent(delta.get("content"))
+                    if (piece.isNotEmpty()) text.append(piece)
+                    val thought = extractThinkingContent(delta)
+                    if (thought.isNotEmpty()) thinking.append(thought)
+                }
                 val finish = choice.get("finish_reason")
                 if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) {
                     val value = finish.asString
@@ -694,12 +713,17 @@ class OpenAiCompatibleAiService(
                 throw NetworkFailure("The connection closed before the AI reply finished.", retryable = true)
             }
         }
-        return ChatResult(text.toString(), finishReason)
+        return ChatResult(text.toString(), thinking.toString(), finishReason)
     }
 
     /** Some proxies buffer an event stream and send it as one text body. */
-    private fun parseEventPlayback(body: String, onProgress: (Int) -> Unit): ChatResult {
+    private fun parseEventPlayback(
+        body: String,
+        onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
+    ): ChatResult {
         val text = StringBuilder()
+        val thinking = StringBuilder()
         var finishReason: String? = null
         var errorMessage: String? = null
         for (rawLine in body.split("\n")) {
@@ -717,7 +741,10 @@ class OpenAiCompatibleAiService(
             if (choices.size() == 0) continue
             val choice = choices[0] as? JsonObject ?: continue
             val delta = (choice.get("delta") as? JsonObject) ?: (choice.get("message") as? JsonObject)
-            text.append(extractTextContent(delta?.get("content")))
+            if (delta != null) {
+                text.append(extractTextContent(delta.get("content")))
+                thinking.append(extractThinkingContent(delta))
+            }
             val finish = choice.get("finish_reason")
             if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) {
                 val value = finish.asString
@@ -726,10 +753,17 @@ class OpenAiCompatibleAiService(
         }
         errorMessage?.let { throw AiException(it) }
         if (text.isNotEmpty()) onProgress(text.length)
-        return ChatResult(text.toString(), finishReason)
+        if (text.isNotEmpty() || thinking.isNotEmpty()) {
+            onStream(AiStreamUpdate(text.toString(), thinking.toString()))
+        }
+        return ChatResult(text.toString(), thinking.toString(), finishReason)
     }
 
-    private fun parseJsonReply(body: String, onProgress: (Int) -> Unit): ChatResult {
+    private fun parseJsonReply(
+        body: String,
+        onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
+    ): ChatResult {
         val root = runCatching { JsonParser.parseString(body) }.getOrNull()
             ?: throw AiException("The AI service returned an unexpected response. The reply was not valid JSON.")
         val obj = root as? JsonObject
@@ -742,10 +776,14 @@ class OpenAiCompatibleAiService(
             ?: throw AiException("The AI service returned no answer. Check the model name in AI settings.")
         val message = first.get("message") as? JsonObject
         val content = extractTextContent(message?.get("content"))
+        val thinking = if (message != null) extractThinkingContent(message) else ""
         val finish = first.get("finish_reason")
         val finishReason = if (finish != null && finish.isJsonPrimitive && !finish.isJsonNull) finish.asString else null
         if (content.isNotEmpty()) onProgress(content.length)
-        return ChatResult(content, finishReason)
+        if (content.isNotEmpty() || thinking.isNotEmpty()) {
+            onStream(AiStreamUpdate(content, thinking))
+        }
+        return ChatResult(content, thinking, finishReason)
     }
 
     private fun extractTextContent(content: JsonElement?): String {
@@ -755,7 +793,10 @@ class OpenAiCompatibleAiService(
             content.isJsonArray -> buildString {
                 for (part in content.asJsonArray) {
                     if (part.isJsonObject) {
-                        val text = part.asJsonObject.get("text")
+                        val obj = part.asJsonObject
+                        val type = obj.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().lowercase()
+                        if (type.contains("thinking") || type.contains("reasoning")) continue
+                        val text = obj.get("text") ?: obj.get("content")
                         if (text != null && text.isJsonPrimitive && text.asJsonPrimitive.isString) {
                             append(text.asString)
                         }
@@ -766,6 +807,39 @@ class OpenAiCompatibleAiService(
             }
             else -> ""
         }
+    }
+
+    /**
+     * Reads reasoning text that some providers send next to the answer, for
+     * example DeepSeek `reasoning_content` or OpenRouter `reasoning`. Thinking
+     * text is shown in the chat and is never written into the document.
+     */
+    private fun extractThinkingContent(delta: JsonObject): String = buildString {
+        for (name in listOf("reasoning_content", "reasoning", "thinking")) {
+            val element = delta.get(name) ?: continue
+            append(thinkingText(element))
+        }
+        val content = delta.get("content")
+        if (content != null && content.isJsonArray) {
+            for (part in content.asJsonArray) {
+                val obj = part as? JsonObject ?: continue
+                val type = obj.get("type")?.takeIf { it.isJsonPrimitive }?.asString.orEmpty().lowercase()
+                if (type.contains("thinking") || type.contains("reasoning")) {
+                    val text = obj.get("text") ?: obj.get("thinking") ?: obj.get("content")
+                    append(thinkingText(text))
+                }
+            }
+        }
+    }
+
+    private fun thinkingText(element: JsonElement?): String = when {
+        element == null || element.isJsonNull -> ""
+        element.isJsonPrimitive -> if (element.asJsonPrimitive.isString) element.asString else ""
+        element.isJsonObject -> {
+            val obj = element.asJsonObject
+            thinkingText(obj.get("text") ?: obj.get("content"))
+        }
+        else -> ""
     }
 
     private fun extractErrorText(obj: JsonObject): String? {
@@ -920,10 +994,19 @@ class OpenAiCompatibleAiService(
         private val FIX_TEXT_SYSTEM_PROMPT = """
             You fix OCR text from PDF pages. Follow the user's instruction exactly.
             Return the COMPLETE text, every line in order, including lines that needed no change. Never summarize, shorten, translate, add commentary, or answer questions.
+            Do not skip any page and do not leave a page marker without its full page text.
             Keep the original language and meaning.
             Keep lines that look like === PAGE 2 === exactly unchanged, because they mark page breaks.
             Reply with ONLY the fixed text. Do not use markdown fences or add notes.
         """.trimIndent()
+
+        private val TRUNCATED_FINISH_REASONS = setOf(
+            "length", "max_tokens", "max_token", "max_output_tokens", "continuation", "incomplete",
+        )
+
+        private val BLOCKED_FINISH_REASONS = setOf(
+            "content_filter", "safety", "recitation", "blocklist", "prohibited_content", "spii",
+        )
 
         private val DESCRIBE_SYSTEM_PROMPT = """
             You describe one PDF page image in detail. Follow the user's instruction about what to include.
@@ -975,6 +1058,7 @@ class OpenAiCompatibleAiService(
 
     private data class ChatResult(
         val text: String,
+        val thinking: String,
         val finishReason: String?,
     )
 

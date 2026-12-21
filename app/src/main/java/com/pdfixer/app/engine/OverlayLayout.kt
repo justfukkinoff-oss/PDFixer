@@ -119,9 +119,13 @@ object OverlayLayout {
         return OverlayPlan(flowLayout(page, width, height), true)
     }
 
-    /** True when original boxes cannot be trusted for the current text. */
+    /**
+     * True when the line boxes cannot hold the current text at all (missing
+     * boxes, invalid sizes, or extremely squeezed text). Auto-placed boxes from
+     * [LineLayout] are real boxes and are used as they are, so the user can
+     * adjust them in the preview.
+     */
     fun needsFallback(page: PdfPage, widthPt: Float = page.widthPt, heightPt: Float = page.heightPt): Boolean {
-        if (page.layoutFallback) return true
         val nonBlank = page.lines.filter { it.text.isNotBlank() }
         if (nonBlank.isEmpty()) return false
         if (nonBlank.any { !it.box.isUsable() || it.text.contains('\n') || it.text.contains('\r') || it.text.contains('\t') }) {

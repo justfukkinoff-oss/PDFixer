@@ -1,0 +1,88 @@
+package com.pdfixer.app.engine
+
+import com.pdfixer.app.domain.model.NormalizedBox
+import com.pdfixer.app.domain.model.OcrLine
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LineLayoutTest {
+
+    private fun oldLines(count: Int): List<OcrLine> = (0 until count).map { index ->
+        OcrLine(
+            id = "l$index",
+            text = "Line $index",
+            box = NormalizedBox(0.1f, 0.08f + index * 0.05f, 0.9f, 0.12f + index * 0.05f),
+        )
+    }
+
+    @Test
+    fun autoPlacedBoxesFitInsideThePageInReadingOrder() {
+        val lines = oldLines(10)
+        val boxes = LineLayout.autoPlacedBoxes(lines, 15)
+
+        assertEquals(15, boxes.size)
+        var previousTop = -1f
+        for (box in boxes) {
+            assertTrue("Box should be usable: $box", box.isUsable())
+            assertTrue(box.left >= 0f && box.right <= 1f)
+            assertTrue(box.top >= 0f && box.bottom <= 1f)
+            assertTrue("Keeps the OCR line height", box.height <= 0.031f)
+            assertTrue("Boxes move down the page", box.top > previousTop)
+            previousTop = box.top
+        }
+    }
+
+    @Test
+    fun autoPlacedBoxesUseSafeDefaultsForAnEmptyPage() {
+        val boxes = LineLayout.autoPlacedBoxes(emptyList(), 4)
+        assertEquals(4, boxes.size)
+        assertTrue(boxes.all { it.isUsable() })
+        assertTrue(boxes.first().top >= 0.05f)
+        assertTrue(boxes.last().bottom <= 0.95f)
+    }
+
+    @Test
+    fun autoPlacedKeepsTextAndStableIds() {
+        val lines = LineLayout.autoPlaced(oldLines(3), listOf("one", "two"), pageIndex = 7, idPrefix = "doc")
+        assertEquals(listOf("one", "two"), lines.map { it.text })
+        assertEquals(listOf("p7-doc-0", "p7-doc-1"), lines.map { it.id })
+    }
+
+    @Test
+    fun movingABoxKeepsItsSizeAndStaysOnThePage() {
+        val box = NormalizedBox(0.1f, 0.2f, 0.5f, 0.24f)
+        val moved = BoxEditor.move(box, 0.1f, -0.05f)
+        assertEquals(0.2f, moved.left, 0.0001f)
+        assertEquals(0.6f, moved.right, 0.0001f)
+        assertEquals(0.15f, moved.top, 0.0001f)
+        assertEquals(0.19f, moved.bottom, 0.0001f)
+
+        val clampedRight = BoxEditor.move(box, 5f, 5f)
+        assertEquals(1f, clampedRight.right, 0.0001f)
+        assertEquals(1f, clampedRight.bottom, 0.0001f)
+        assertEquals(box.width, clampedRight.width, 0.0001f)
+
+        val clampedLeft = BoxEditor.move(box, -5f, -5f)
+        assertEquals(0f, clampedLeft.left, 0.0001f)
+        assertEquals(0f, clampedLeft.top, 0.0001f)
+    }
+
+    @Test
+    fun resizingKeepsTheTopLeftCornerAndEnforcesAMinimumSize() {
+        val box = NormalizedBox(0.1f, 0.2f, 0.5f, 0.3f)
+        val bigger = BoxEditor.resize(box, 0.2f, 0.1f)
+        assertEquals(0.1f, bigger.left, 0.0001f)
+        assertEquals(0.2f, bigger.top, 0.0001f)
+        assertEquals(0.7f, bigger.right, 0.0001f)
+        assertEquals(0.4f, bigger.bottom, 0.0001f)
+
+        val tiny = BoxEditor.resize(box, -5f, -5f)
+        assertEquals(box.left + BoxEditor.MIN_WIDTH, tiny.right, 0.0001f)
+        assertEquals(box.top + BoxEditor.MIN_HEIGHT, tiny.bottom, 0.0001f)
+
+        val huge = BoxEditor.resize(box, 5f, 5f)
+        assertEquals(1f, huge.right, 0.0001f)
+        assertEquals(1f, huge.bottom, 0.0001f)
+    }
+}

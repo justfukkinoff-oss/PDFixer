@@ -50,6 +50,8 @@ class PhotoDescriptionsTest {
         assertEquals(original.heightPt, updated.heightPt, 0f)
         assertTrue(updated.layoutFallback)
         assertEquals(2, updated.lines.size)
+        assertTrue("Each line needs its own usable box", updated.lines.all { it.box.isUsable() })
+        assertTrue(updated.lines[1].box.top > updated.lines[0].box.top)
         assertEquals("EXHIBIT A", updated.lines.first().text)
         assertEquals("A person standing in a room beside a table with papers.", updated.lines.last().text)
     }
@@ -68,11 +70,12 @@ class PhotoDescriptionsTest {
         )
         val plan = OverlayLayout.plan(updated)
 
-        assertTrue(plan.usedFallback)
-        assertTrue(plan.pieces.isNotEmpty())
+        assertFalse(plan.usedFallback)
+        assertTrue(plan.pieces.size >= 2)
         val overlayText = plan.pieces.joinToString(" ") { it.text }
         assertTrue("Overlay text was: $overlayText", overlayText.contains("A person standing in a room"))
         assertTrue("Overlay text was: $overlayText", overlayText.contains("A window is behind the person."))
+        assertTrue("Description lines need separate boxes", plan.pieces[1].top < plan.pieces[0].top)
     }
 
     @Test
