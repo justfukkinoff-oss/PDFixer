@@ -2,10 +2,10 @@ name: Android APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, PDFixer-Pro ]
     tags: [ "v*" ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, PDFixer-Pro ]
   workflow_dispatch:
 
 permissions:
