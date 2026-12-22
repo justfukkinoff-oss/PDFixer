@@ -18,28 +18,30 @@ import kotlinx.coroutines.withContext
 import kotlin.math.max
 
 /**
- * Loads a sampled, low-memory (RGB_565) page image off the main thread and
- * recycles it as soon as the page leaves composition. Preview pages no longer
- * stay in memory after the preview closes.
+ * Loads a sampled, low-memory (RGB_565) page image off the main thread.
+ *
+ * The bitmap is dropped from the composition when the page, thumbnail, or
+ * preview leaves the screen. It is never recycled by hand: Compose may still
+ * draw a bitmap for one more frame while the screen is being replaced, and
+ * recycling it there crashes the app. The garbage collector frees it instead.
  */
 @Composable
 fun rememberPageBitmap(path: String, maxDimension: Int = 1600): ImageBitmap? {
     val holder = remember(path, maxDimension) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(path, maxDimension) {
         val bitmap = withContext(Dispatchers.IO) {
-            val decoded = decodeSampledBitmap(path, maxDimension)
             if (!currentCoroutineContext().isActive) {
-                decoded?.recycle()
                 null
             } else {
-                decoded
+                decodeSampledBitmap(path, maxDimension)
             }
         }
         if (bitmap != null) holder.value = bitmap
     }
     DisposableEffect(path, maxDimension) {
         onDispose {
-            holder.value?.recycle()
+            // Only drop the reference. Do not call recycle() on a bitmap that a
+            // Compose Image may still be drawing during this transition.
             holder.value = null
         }
     }

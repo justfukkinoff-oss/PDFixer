@@ -1656,6 +1656,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Sends the chosen page images to the vision model. Each finished description is saved at once. */
     fun startPhotoDescriptions(pageIndices: List<Int>, instruction: String) {
+        try {
+            startPhotoDescriptionsInternal(pageIndices, instruction)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // Keep the app open and show the reason instead of closing silently.
+            postMessage("Could not start photo descriptions: ${e.message?.takeIf { it.isNotBlank() } ?: e.javaClass.simpleName}")
+        }
+    }
+
+    private fun startPhotoDescriptionsInternal(pageIndices: List<Int>, instruction: String) {
         val state = _uiState.value
         if (state.importing || state.aiRunning) return
         val pages = state.pages

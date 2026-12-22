@@ -34,16 +34,23 @@ class AiRunService : Service() {
             ?: "PDFixer AI is working"
         val text = intent?.getStringExtra(EXTRA_TEXT)?.takeIf { it.isNotBlank() }
             ?: "Corrected text is saved as it arrives."
-        val notification = buildNotification(title, text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        val started = runCatching {
+            val notification = buildNotification(title, text)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC,
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        }.isSuccess
+        if (!started) {
+            // Never let a notification or foreground-service limit crash the
+            // app. The AI work still runs in EditorSession while the app is open.
+            stopSelf()
         }
         return START_NOT_STICKY
     }
