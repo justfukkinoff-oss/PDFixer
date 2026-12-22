@@ -5,6 +5,7 @@ import com.pdfixer.app.domain.model.AiSession
 import com.pdfixer.app.domain.model.AiSettings
 import com.pdfixer.app.domain.model.ChunkStatus
 import com.pdfixer.app.domain.model.PdfPage
+import com.pdfixer.app.domain.model.PhotoSession
 import com.pdfixer.app.domain.model.ProgressInfo
 import com.pdfixer.app.domain.model.ThemeMode
 import com.pdfixer.app.engine.FindOptions
@@ -45,7 +46,6 @@ data class UiState(
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val spellcheckEnabled: Boolean = false,
-    val spellcheckCount: Int = 0,
     val findOpen: Boolean = false,
     val findOptions: FindOptions = FindOptions(),
     val findMatchCount: Int = 0,
@@ -60,8 +60,11 @@ data class UiState(
     val aiChatOpen: Boolean = false,
     val aiMessages: List<AiChatMessage> = emptyList(),
     val aiSession: AiSession? = null,
+    val photoSession: PhotoSession? = null,
+    val photoPickerOpen: Boolean = false,
     val aiRunning: Boolean = false,
     val aiStatus: String? = null,
+    val aiDonePrompt: Boolean = false,
     val boxPreviewOpen: Boolean = false,
     val exportProgress: ProgressInfo? = null,
 ) {
@@ -69,4 +72,5 @@ data class UiState(
     val hasBusyExport: Boolean get() = exportProgress != null
     val pendingAiParts: Int get() = aiSession?.chunks?.count { it.status != ChunkStatus.DONE } ?: 0
     val totalAiParts: Int get() = aiSession?.chunks?.size ?: 0
+    val pendingPhotoParts: Int get() = photoSession?.items?.count { it.status != ChunkStatus.DONE } ?: 0
 }

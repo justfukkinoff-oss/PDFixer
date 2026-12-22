@@ -3,10 +3,12 @@ package com.pdfixer.app.data
 import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.stream.JsonWriter
 import com.pdfixer.app.domain.model.ProjectDraft
 import com.pdfixer.app.domain.model.RulesFile
 import com.pdfixer.app.domain.model.SavedRule
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 
@@ -36,7 +38,12 @@ class DraftStore(context: Context) {
     fun saveDraft(draft: ProjectDraft) {
         currentDir.mkdirs()
         val temp = File(currentDir, "draft.json.tmp")
-        temp.writeText(gson.toJson(draft), Charsets.UTF_8)
+        // Stream the JSON straight to the file instead of building one huge string.
+        FileOutputStream(temp).bufferedWriter(Charsets.UTF_8).use { writer ->
+            val json = JsonWriter(writer)
+            gson.toJson(draft, ProjectDraft::class.java, json)
+            json.flush()
+        }
         try {
             Files.move(
                 temp.toPath(),
@@ -52,11 +59,14 @@ class DraftStore(context: Context) {
     @Synchronized
     fun loadDraft(): ProjectDraft? {
         if (!draftFile.exists()) return null
-        val draft = runCatching { gson.fromJson(draftFile.readText(Charsets.UTF_8), ProjectDraft::class.java) }
+        val draft = runCatching {
+            draftFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                gson.fromJson(reader, ProjectDraft::class.java)
+            }
+        }
             .onFailure { Log.w(TAG, "Could not read draft", it) }
             .getOrNull() ?: return null
         if (draft.version != ProjectDraft.DRAFT_VERSION) return null
-        if (draft.pages.isEmpty()) return null
         if (draft.pages.isEmpty()) return null
         if (draft.pages.any { !File(it.imagePath).exists() }) return null
         return draft

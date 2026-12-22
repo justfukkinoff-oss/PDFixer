@@ -65,7 +65,9 @@ interface OcrEngine {
  */
 class MlKitOcrEngine : OcrEngine {
 
-    private var recognizer: TextRecognizer = newRecognizer()
+    // Created on first use and released after each import, so the OCR model does
+    // not stay in memory while the editor is open.
+    private var recognizer: TextRecognizer? = null
 
     override suspend fun recognize(bitmap: Bitmap, pageIndex: Int): OcrPageResult = withContext(Dispatchers.IO) {
         currentCoroutineContext().ensureActive()
@@ -136,8 +138,9 @@ class MlKitOcrEngine : OcrEngine {
 
     @Synchronized
     private fun recognizeOnce(bitmap: Bitmap, pageIndex: Int): List<OcrLine> {
+        val client = recognizer ?: newRecognizer().also { recognizer = it }
         val image = InputImage.fromBitmap(bitmap, 0)
-        val task = recognizer.process(image)
+        val task = client.process(image)
         val result = try {
             Tasks.await(task, OCR_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         } catch (e: TimeoutException) {
@@ -204,13 +207,14 @@ class MlKitOcrEngine : OcrEngine {
 
     @Synchronized
     private fun resetRecognizer() {
-        runCatching { recognizer.close() }
+        runCatching { recognizer?.close() }
         recognizer = newRecognizer()
     }
 
     @Synchronized
     override fun close() {
-        runCatching { recognizer.close() }
+        runCatching { recognizer?.close() }
+        recognizer = null
     }
 
     private companion object {

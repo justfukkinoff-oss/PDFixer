@@ -181,4 +181,99 @@ class DocumentTextCodecTest {
         assertTrue(DocumentTextCodec.keepsPageText(before, before.replace("HELO", "HELLO")))
         assertFalse(DocumentTextCodec.keepsPageText(before, "1 HELLO WORLD\n2 SOME TEXT\n3 MORE TEXT\n4 END"))
     }
+
+    @Test
+    fun removingAHeaderAndFooterLeavesRemainingLinesOnTheirOwnBoxes() {
+        val original = page(1, listOf("RUNNING HEADER", "Body line one", "Body line two", "Page 1"))
+        val edited = "Body line one\nBody line two"
+
+        val decoded = DocumentTextCodec.applyToPages(listOf(original), edited)
+        val lines = decoded.single().lines
+
+        assertEquals(listOf("Body line one", "Body line two"), lines.map { it.text })
+        assertEquals(original.lines[1].box, lines[0].box)
+        assertEquals(original.lines[2].box, lines[1].box)
+        assertTrue(decoded.single().layoutFallback)
+
+        val plan = OverlayLayout.plan(decoded.single())
+        assertFalse(plan.usedFallback)
+        assertEquals(2, plan.pieces.size)
+        // PDF pieces use a bottom-left origin, so a higher box.top gives a lower PDF top.
+        assertEquals((1f - original.lines[1].box.top) * 792f, plan.pieces[0].top, 0.5f)
+    }
+
+    @Test
+    fun blankLinesAndEmptyBoxesDoNotBreakThePerPageOverlay() {
+        val original = page(1, listOf("HEADER", "Body line one", "Body line two", "FOOTER"))
+        // Keep the line count but leave the removed header and footer as empty boxes.
+        val decoded = DocumentTextCodec.applyToPages(listOf(original), "\nBody line one\nBody line two\n")
+        val page = decoded.single()
+        assertEquals(4, page.lines.size)
+        val plan = OverlayLayout.plan(page)
+        assertFalse(plan.usedFallback)
+        assertEquals(listOf("Body line one", "Body line two"), plan.pieces.map { it.text })
+        assertEquals((1f - original.lines[1].box.top) * 792f, plan.pieces[0].top, 0.5f)
+
+        val oddPage = page.copy(
+            lines = listOf(
+                OcrLine("blank", "   ", NormalizedBox(0f, 0f, 0f, 0f)),
+                original.lines[1],
+                OcrLine("blank2", "", NormalizedBox(0.1f, 0.9f, 0.9f, 0.95f)),
+            ),
+        )
+        val oddPlan = OverlayLayout.plan(oddPage)
+        assertFalse(oddPlan.usedFallback)
+        assertEquals(1, oddPlan.pieces.size)
+        assertEquals("Body line one", oddPlan.pieces[0].text)
+    }
+
+    @Test
+    fun pageWithAllLinesRemovedProducesNoOverlayAndNoError() {
+        val pages = listOf(page(1, listOf("ONLY A HEADER")), page(2, listOf("second page")))
+        val edited = DocumentTextCodec.marker(2) + "\nsecond page"
+        val decoded = DocumentTextCodec.applyToPages(pages, edited)
+
+        assertTrue(decoded[0].lines.isEmpty())
+        assertEquals("second page", decoded[1].text())
+        val plan = OverlayLayout.plan(decoded[0])
+        assertTrue(plan.pieces.isEmpty())
+        assertTrue(OverlayLayout.plan(decoded[0].copy(lines = emptyList())).pieces.isEmpty())
+    }
+
+    @Test
+    fun appendToSectionAddsDescriptionUnderThatPageOnly() {
+        val text = "first page\n=== PAGE 2 ===\nsecond page"
+        val updated = DocumentTextCodec.appendToSection(
+            text,
+            sectionIndex = 1,
+            newLines = listOf("A photo of a room.", "Two people sit at a table.", "=== PAGE 9 ==="),
+        )
+        assertTrue(updated != null)
+        val sections = DocumentTextCodec.parsePageSections(updated!!)
+        assertEquals(2, sections.size)
+        assertEquals("first page", sections[0].body())
+        assertTrue(sections[1].body().startsWith("second page\n\nA photo of a room.\nTwo people sit at a table."))
+        assertEquals(null, DocumentTextCodec.appendToSection(text, 5, listOf("lost")))
+        assertEquals(null, DocumentTextCodec.appendToSection(text, 0, listOf("   ")))
+    }
+
+    @Test
+    fun descriptionLandingInEditorTextKeepsExistingBoxesAndAddsBoxesBelow() {
+        val original = page(1, listOf("Figure 1", "A room."))
+        val text = DocumentTextCodec.encode(listOf(original))
+        val updated = DocumentTextCodec.appendToSection(text, 0, listOf("A person stands beside a table full of papers in the room."))
+        assertTrue(updated != null)
+        val pages = DocumentTextCodec.applyToPages(listOf(original), updated!!)
+        val lines = pages.single().lines
+
+        assertEquals(listOf("Figure 1", "A room.", "", "A person stands beside a table full of papers in the room."), lines.map { it.text })
+        assertEquals(original.lines[0].box, lines[0].box)
+        assertEquals(original.lines[1].box, lines[1].box)
+        val descriptionLine = lines.last()
+        assertTrue(descriptionLine.box.isUsable())
+        assertTrue(
+            "Description box should sit below the page text",
+            descriptionLine.box.top > original.lines[1].box.bottom - 0.0001f,
+        )
+    }
 }

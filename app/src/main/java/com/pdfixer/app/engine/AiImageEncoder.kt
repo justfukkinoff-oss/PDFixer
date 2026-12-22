@@ -26,7 +26,11 @@ object AiImageEncoder {
             while (longSide / (sample * 2) >= maxDimension) {
                 sample *= 2
             }
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
+            // Photos are sent as JPEG, so RGB_565 halves the decode memory with no visible loss.
+            val options = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
             val decoded = BitmapFactory.decodeFile(imagePath, options) ?: return null
             val scale = min(1f, maxDimension.toFloat() / max(decoded.width, decoded.height))
             val scaled = if (scale < 1f) {

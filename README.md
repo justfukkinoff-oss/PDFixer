@@ -27,7 +27,7 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
 
 1. **Upload** — The app opens directly to the text editor with an **Upload PDF** button in the center. Pick any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200, 250, or 300 DPI (default 300). The original text layer is discarded, so broken text can never leak into the new file.
 2. **Live import status** — A status bar at the top and a progress panel show each stage in real time: opening the PDF, converting page images, then OCR page by page with a page counter and line count. Import can be cancelled.
-3. **OCR and boxes** — On-device ML Kit text recognition runs page by page on a background thread with a timeout. Blank or low-contrast pages get a contrast-enhanced retry and a 1.5x upscale retry before they are reported as blank. Every line stores its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. Line boxes come from ML Kit word boxes. When text edits change the line count, `LineLayout` places new boxes in reading order with realistic line heights instead of squeezing all text into one box.
+3. **OCR and boxes** — On-device ML Kit text recognition runs page by page on a background thread with a timeout. Blank or low-contrast pages get a contrast-enhanced retry and a 1.5x upscale retry before they are reported as blank. Every line stores its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. Line boxes come from ML Kit word boxes. The OCR model is released as soon as the import finishes. When text edits change the line count, `LineLayout` keeps the old box of every line that still matches an old line and places new or rewritten lines between their nearest matched neighbours. Removing a header or footer therefore leaves the text below on its original lines, and pages with all lines removed export with no text overlay and no error.
 4. **Edit** — When OCR finishes, the text loads into the editor. The bottom quick-access toolbar holds:
    - **Undo** and **Redo** with text snapshots, including box moves.
    - **Find & Replace** with live match counts, replace first or all, match case, whole word, and an optional regex mode.
@@ -36,13 +36,24 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
    - **Tools**: join line-break hyphens, fix ligatures and encoding, and remove empty lines.
    - **Fix with AI** (optional, bring your own key).
    - **Preview & Export**.
-5. **Fix with AI** — A chat-style screen shows your instruction, the model's streaming reply, and any thinking text the provider reports (thinking is never written into the document). Corrected text streams straight into the editor and is saved as it arrives. The document is sent in parts that follow whole pages. If a call stops or fails, completed parts stay in the editor and are saved in the draft, and **Retry remaining** sends only the parts that are not done yet. A reply that drops or changes page markers, or wipes page text, is rejected; too-large or cut-off parts are split in half and retried automatically. OCR text edits stay disabled while the AI runs, and manual edits made while paused are used when you retry.
-6. **Check text positions** — When the AI fix completes, a page preview opens automatically (it is also available from **Preview & Export**). The page image is shown with a shaded box for every text line. Tap a box to select it, drag it to move it, or drag its corner dot to resize it. This matters for searching, highlighting, and redaction on the finished PDF. **Reset page** spreads the boxes again, and the page can be changed with the arrows.
-7. **Export** — Always a **new file** through SAF CreateDocument:
+5. **Fix with AI** — A chat-style screen shows your instruction, the model's streaming reply, and any thinking text the provider reports (thinking is never written into the document). There is one **Fix OCR text** quick fix. It loads a complete correction prompt into the prompt box; you can edit it or add your own tasks before you send. Corrected text streams straight into the editor and is saved as it arrives. The document is sent in parts that follow whole pages. If a call stops or fails, completed parts stay in the editor and are saved in the draft, and **Retry remaining** sends only the parts that are not done yet. A reply that drops or changes page markers, or wipes page text, is rejected; too-large or cut-off parts are split in half and retried automatically. OCR text edits stay disabled while the AI runs, and manual edits made while paused are used when you retry.
+   - **Keeps running in the background** — Import, export, AI fixes, and photo descriptions run in a process-wide session with a foreground data-sync service and a progress notification. Closing the chat, switching screens, or opening another app does not drop the AI connection. The work survives activity recreation, and the notification tap returns to the app.
+   - **Finish choice** — When all AI steps finish, a dialog asks **Return to editor** or **Export PDF**. Export opens the text-position preview so you can check the boxes before creating the new PDF.
+6. **Describe photos and diagrams (vision model)** — Pages with little or no OCR text show a photo hint banner after import, and **Describe photos with AI** is always in the chat and the top menu. A page picker shows thumbnails, pre-selects likely photo or diagram pages, and lets you edit the description prompt. Only the chosen page images go to the separate **photo description model** in AI settings. That model can be a vision model while text fixes keep their own text model. Each finished description is appended under its page as searchable text and saved at once. Retry sends only the pages that are not described yet.
+7. **Check text positions** — The preview opens from **Preview & Export** or from the finish dialog. The page image is shown with a shaded box for every text line. Pinch with two fingers or use the **− / + / Fit** zoom controls and two-finger pan to zoom in up to 5x for precise edits. Tap a box to select it. Drag a box up or down to move it, or drag the corner dot to change its height. Box side edges are locked to the page margins so every box stays aligned side to side. This matters for searching, highlighting, and redaction on the finished PDF. **Reset page** spreads the boxes again, and the page can be changed with the arrows.
+8. **Export** — Always a **new file** through SAF CreateDocument:
    - **Searchable PDF**: page JPEGs plus an invisible text layer (PDF text rendering mode `3 Tr`) placed from the line boxes.
    - **Plain text (.txt)** and **Markdown (.md)**.
 
-Drafts are saved automatically while you type, while the AI streams, and when box edits end. They are restored on the next launch, including the AI session, so a retry after closing the app still sends only the remaining parts.
+Drafts are saved automatically while you type, while the AI streams, and when box edits end. They are restored on the next launch, including both AI sessions (text fixes and photo descriptions), so a retry after closing the app still sends only the remaining parts.
+
+## Memory and speed
+
+- OCR runs one page at a time, recycles each bitmap, and closes the ML Kit recognizer after the import so the editor does not keep the OCR model in memory.
+- The preview decodes one sampled RGB_565 page image at a time (about half the memory of ARGB_8888) and recycles it when the preview closes or the page changes.
+- Draft saves stream JSON directly to the file and load through a buffered reader, so a large document does not build one giant string in memory.
+- Finished AI parts drop their duplicate original and corrected text copies. Undo history is capped by total text size as well as step count.
+- Spellcheck runs once per text change, not twice, and pauses while AI streams.
 
 ## Themes
 
@@ -62,6 +73,8 @@ Each page is rasterized, OCRed, and exported one at a time so every page bitmap 
 
 The new PDF's text layer uses standard Helvetica with WinAnsi encoding, so Latin text, numbers, and common punctuation stay searchable. Characters outside that set cannot be represented by this lightweight built-in font and may not search correctly.
 
+Boxes are aligned per page. Blank lines and empty boxes are skipped when the text layer is built, so removing repeated headers and footers never leaves an empty search box or an error. If a page is fully emptied, it is exported as its image only.
+
 ## Non-destructive export
 
 - PDFixer never writes to the imported document URI. It first copies the PDF into app-private storage.
@@ -78,7 +91,8 @@ AI is optional and off by default. Manual editing, OCR, spellcheck, and export n
 - The network client has no logging interceptor and errors never include the key.
 - Requests stream directly from the phone to the endpoint chosen by the user (OpenAI-compatible chat completions, with presets for 11 providers and support for any custom endpoint). PDFixer has no server. Streaming uses server-sent events, and transient HTTP errors (429/5xx) and network failures retry with backoff.
 - AI settings can load the provider's live model list and search it. Model limits from the list (context window, output limit) are used to size each part, so a document that fits is sent in fewer requests. If a provider reports the input is too long, the reply was cut off, or the reply skips page text, only that part is split and retried.
-- Only the document text goes to the provider for **Fix with AI**. Page images stay on the device.
+- Only the document text goes to the provider for **Fix with AI**. Page images stay on the device unless you use **Describe photos** and pick those pages. Only the picked page images go to the vision model, using the same endpoint and key.
+- A running AI fix or photo description uses an Android foreground service with a progress notification, so the system keeps the network connection alive while the app is in the background. The notification permission is requested when the first AI run starts; if it is denied, the service still runs without a visible notification.
 - AI output is untrusted. Replies are checked for missing page markers and missing page text before they are applied. Bad replies are reverted, never kept.
 
 ## Tests
@@ -90,8 +104,8 @@ AI is optional and off by default. Manual editing, OCR, spellcheck, and export n
 The JVM tests cover:
 
 - **Built-in cleanup buttons** — `CleanupEngineTest`: extra spaces, line-break hyphens (including box union and soft hyphens), encoding/ligatures, rule application, and line remapping.
-- **Line layout and box editing** — `LineLayoutTest`: auto-placed box order, page bounds, line height, and box move/resize limits.
-- **Document text, streaming, and resume** — `DocumentTextCodecTest` and `DocumentTextStreamingTest`: page markers, page-section chunking, partial streaming into the editor, replacing only target pages, rejecting changed or missing markers, and splitting parts.
+- **Line layout and box editing** — `LineLayoutTest`: auto-placed box order, page bounds, line height, header-removal alignment, new-line placement between neighbours, fully rewritten pages, and locked-column vertical move/resize.
+- **Document text, streaming, and resume** — `DocumentTextCodecTest` and `DocumentTextStreamingTest`: page markers, page-section chunking, partial streaming into the editor, replacing only target pages, rejecting changed or missing markers, splitting parts, correct boxes after header removal, blank/empty boxes, empty pages, and appending photo descriptions to a single page.
 - **Find & replace** — `FindReplaceEngineTest`: plain, match case, whole word, regex, replace all, and replace first.
 - **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback.
 - **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and separate boxes.
@@ -109,7 +123,8 @@ app/src/main/java/com/pdfixer/app/
   pdf/               PdfRenderer flattener + streaming PdfExporter
   data/              DraftStore (versioned draft autosave)
   security/          SecureKeyStore (Android Keystore AES-GCM)
-  ui/                Editor screen, AI chat overlay, box preview, theme, MainViewModel
+  ui/                Editor screen, AI chat overlay, photo picker, box preview, theme,
+                     MainViewModel, EditorSession (process-wide state), AiRunService
 .github/workflows/android.yml   Tests + debug APK build + artifact upload
 ```
 

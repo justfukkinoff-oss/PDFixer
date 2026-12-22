@@ -5,6 +5,10 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +34,8 @@ import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -53,8 +59,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
@@ -64,6 +74,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.pdfixer.app.domain.model.NormalizedBox
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
@@ -91,7 +102,9 @@ fun BoxPreviewScreen(
     val safePosition = pagePosition.coerceIn(0, pages.lastIndex)
     val page = pages[safePosition]
     var selectedLineId by remember(page.index) { mutableStateOf<String?>(null) }
-    val bitmap = rememberPageBitmap(page.imagePath, maxDimension = 2048)
+    var zoom by remember(page.index) { mutableStateOf(1f) }
+    var pan by remember(page.index) { mutableStateOf(Offset.Zero) }
+    val bitmap = rememberPageBitmap(page.imagePath, maxDimension = 1600)
     val selectedLine = page.lines.firstOrNull { it.id == selectedLineId }
 
     LaunchedEffect(page.index, page.lines) {
@@ -151,7 +164,7 @@ fun BoxPreviewScreen(
                     )
                     Spacer(Modifier.width(7.dp))
                     Text(
-                        text = "Shaded boxes show where the text sits on the page for search, highlight, and redaction. Tap a box to select it. Drag to move it. Drag the corner dot to resize.",
+                        text = "Shaded boxes show where the text sits for search, highlight, and redaction. Pinch or use + and − to zoom. Tap a box to select it. Drag it up or down; boxes stay aligned to the page margins. Drag the corner dot to change its height.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -173,34 +186,92 @@ fun BoxPreviewScreen(
                 }
                 val displayWidth = minOf(maxWidth, maxHeight * aspect)
                 val displayHeight = displayWidth / aspect
+                val density = LocalDensity.current
+                val displayWidthPx = with(density) { displayWidth.toPx() }
+                val displayHeightPx = with(density) { displayHeight.toPx() }
+                fun clampPan(offset: Offset, scale: Float): Offset {
+                    val maxX = (displayWidthPx * (scale - 1f) / 2f).coerceAtLeast(0f)
+                    val maxY = (displayHeightPx * (scale - 1f) / 2f).coerceAtLeast(0f)
+                    return Offset(offset.x.coerceIn(-maxX, maxX), offset.y.coerceIn(-maxY, maxY))
+                }
+                fun applyZoom(next: Float) {
+                    zoom = next.coerceIn(MIN_PREVIEW_ZOOM, MAX_PREVIEW_ZOOM)
+                    pan = if (zoom <= 1f) Offset.Zero else clampPan(pan, zoom)
+                }
                 Box(
                     modifier = Modifier
-                        .size(displayWidth, displayHeight)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(Color.White),
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .pointerInput(page.index, displayWidthPx, displayHeightPx) {
+                            // Two fingers zoom and pan the page. One finger still
+                            // selects and drags text boxes inside BoxOverlay.
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val pressed = event.changes.count { it.pressed }
+                                    if (pressed >= 2) {
+                                        val zoomChange = event.calculateZoom()
+                                        val panChange = event.calculatePan()
+                                        if (zoomChange != 1f || panChange != Offset.Zero) {
+                                            event.changes.forEach { change ->
+                                                if (change.positionChanged()) change.consume()
+                                            }
+                                            zoom = (zoom * zoomChange).coerceIn(MIN_PREVIEW_ZOOM, MAX_PREVIEW_ZOOM)
+                                            pan = if (zoom <= 1f) Offset.Zero else clampPan(pan + panChange, zoom)
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center,
                 ) {
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap,
-                            contentDescription = "Page ${page.index} image",
-                            contentScale = ContentScale.FillBounds,
+                    Box(
+                        modifier = Modifier
+                            .size(displayWidth, displayHeight)
+                            .graphicsLayer {
+                                scaleX = zoom
+                                scaleY = zoom
+                                translationX = pan.x
+                                translationY = pan.y
+                                transformOrigin = TransformOrigin.Center
+                            }
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(Color.White),
+                    ) {
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = "Page ${page.index} image",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier.matchParentSize(),
+                            )
+                        } else {
+                            Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        BoxOverlay(
+                            pageIndex = page.index,
+                            lines = page.lines,
+                            selectedLineId = selectedLineId,
+                            onSelect = { selectedLineId = it },
+                            onDrag = { lineId, mode, dxNorm, dyNorm ->
+                                viewModel.dragLineBox(page.index, lineId, mode, dxNorm, dyNorm)
+                            },
+                            onDragEnd = viewModel::finishBoxEdit,
                             modifier = Modifier.matchParentSize(),
                         )
-                    } else {
-                        Box(modifier = Modifier.matchParentSize(), contentAlignment = Alignment.Center) {
-                            CircularProgressIndicator()
-                        }
                     }
-                    BoxOverlay(
-                        pageIndex = page.index,
-                        lines = page.lines,
-                        selectedLineId = selectedLineId,
-                        onSelect = { selectedLineId = it },
-                        onDrag = { lineId, mode, dxNorm, dyNorm ->
-                            viewModel.dragLineBox(page.index, lineId, mode, dxNorm, dyNorm)
+                    ZoomControls(
+                        zoom = zoom,
+                        onZoomOut = { applyZoom(zoom / ZOOM_STEP) },
+                        onZoomIn = { applyZoom(zoom * ZOOM_STEP) },
+                        onFit = {
+                            zoom = 1f
+                            pan = Offset.Zero
                         },
-                        onDragEnd = viewModel::finishBoxEdit,
-                        modifier = Modifier.matchParentSize(),
+                        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
                     )
                 }
             }
@@ -280,6 +351,58 @@ fun BoxPreviewScreen(
                         Text("Looks good · Export corrected PDF")
                     }
                 }
+            }
+        }
+    }
+}
+
+private const val MIN_PREVIEW_ZOOM = 1f
+private const val MAX_PREVIEW_ZOOM = 5f
+private const val ZOOM_STEP = 1.35f
+
+@Composable
+private fun ZoomControls(
+    zoom: Float,
+    onZoomOut: () -> Unit,
+    onZoomIn: () -> Unit,
+    onFit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
+        tonalElevation = 4.dp,
+        shadowElevation = 3.dp,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = onZoomOut,
+                enabled = zoom > MIN_PREVIEW_ZOOM + 0.001f,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(Icons.Rounded.ZoomOut, contentDescription = "Zoom out")
+            }
+            Text(
+                text = "${(zoom * 100).roundToInt()}%",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.width(46.dp),
+            )
+            IconButton(
+                onClick = onZoomIn,
+                enabled = zoom < MAX_PREVIEW_ZOOM - 0.001f,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(Icons.Rounded.ZoomIn, contentDescription = "Zoom in")
+            }
+            TextButton(
+                onClick = onFit,
+                enabled = zoom > MIN_PREVIEW_ZOOM + 0.001f,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text("Fit")
             }
         }
     }

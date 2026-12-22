@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -72,7 +73,7 @@ import java.net.URL
 fun AiSettingsDialog(
     settings: AiSettings,
     onDismiss: () -> Unit,
-    onSave: (endpoint: String, model: String, apiKey: String?, removeKey: Boolean) -> Unit,
+    onSave: (endpoint: String, model: String, visionModel: String, apiKey: String?, removeKey: Boolean) -> Unit,
     models: List<AiModelInfo> = emptyList(),
     modelsLoading: Boolean = false,
     modelsError: String? = null,
@@ -85,9 +86,11 @@ fun AiSettingsDialog(
 ) {
     var endpoint by remember { mutableStateOf(settings.endpoint) }
     var model by remember { mutableStateOf(settings.model) }
+    var visionModel by remember { mutableStateOf(settings.visionModel) }
     var apiKey by remember { mutableStateOf("") }
     var showKey by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
+    var visionQuery by remember { mutableStateOf("") }
     var localError by remember { mutableStateOf<String?>(null) }
 
     fun requestModels(endpointText: String, key: String?) {
@@ -108,13 +111,19 @@ fun AiSettingsDialog(
     fun validate(): String? {
         val cleanEndpoint = endpoint.trim()
         val cleanModel = model.trim()
+        val cleanVision = visionModel.trim()
         val url = runCatching { URL(cleanEndpoint) }.getOrNull()
-        return when {
-            url == null || url.protocol != "https" || url.host.isNullOrBlank() ->
-                "Enter a valid https:// endpoint URL."
-            cleanModel.isEmpty() -> "Enter or pick a model name."
-            else -> null
+        if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+            return "Enter a valid https:// endpoint URL."
         }
+        if (cleanModel.isEmpty()) return "Enter or pick a model name."
+        if (cleanVision.isNotEmpty()) {
+            val info = models.firstOrNull { it.id.equals(cleanVision, ignoreCase = true) }
+            if (AiModelCatalog.supportsImages(cleanVision, info) == false) {
+                return "The photo description model is listed as text only. Pick a vision model, or leave it blank to use the text model."
+            }
+        }
+        return null
     }
 
     // Load the live model list for the saved provider when the dialog opens.
@@ -161,7 +170,13 @@ fun AiSettingsDialog(
                     val error = validate()
                     localError = error
                     if (error == null) {
-                        onSave(AiModelCatalog.chatUrlFor(endpoint), model.trim(), apiKey.takeIf { it.isNotBlank() }, false)
+                        onSave(
+                            AiModelCatalog.chatUrlFor(endpoint),
+                            model.trim(),
+                            visionModel.trim(),
+                            apiKey.takeIf { it.isNotBlank() },
+                            false,
+                        )
                         onDismiss()
                     }
                 },
@@ -172,7 +187,7 @@ fun AiSettingsDialog(
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(
-                text = "Use your own AI key. Nothing is sent until you tap Fix with AI. Corrected text streams into the editor and is saved as it arrives.",
+                text = "Use your own AI key. Nothing is sent until you tap Fix with AI or describe photos. Pick a model for text fixes and, if you want, a separate vision model for photo descriptions.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -192,7 +207,9 @@ fun AiSettingsDialog(
                         onClick = {
                             endpoint = preset.endpoint
                             model = preset.model
+                            visionModel = ""
                             query = ""
+                            visionQuery = ""
                             localError = null
                             onClearTest()
                             val typedKey = apiKey.trim().takeIf { it.isNotEmpty() }
@@ -380,6 +397,109 @@ fun AiSettingsDialog(
                 )
             }
 
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            Text(
+                text = "Photo description model (vision)",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                text = "Used only for page images (photos, charts, diagrams). Text fixes keep using the model above. Leave this blank to use the same model for both.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                value = visionModel,
+                onValueChange = { visionModel = it; localError = null },
+                label = { Text("Vision model name") },
+                placeholder = { Text("Same as text model (${model.trim().ifEmpty { AiSettings.DEFAULT_MODEL }})") },
+                singleLine = true,
+                trailingIcon = {
+                    if (visionModel.isNotEmpty()) {
+                        IconButton(onClick = { visionModel = ""; visionQuery = "" }) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Use the text model for photos")
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+            )
+            val visionInfo = remember(models, visionModel) {
+                models.firstOrNull { it.id.equals(visionModel.trim(), ignoreCase = true) }
+            }
+            if (visionModel.isNotBlank()) {
+                val supports = AiModelCatalog.supportsImages(visionModel.trim(), visionInfo)
+                Text(
+                    text = when (supports) {
+                        true -> "This model reads page images."
+                        false -> "This model is listed as text only. Pick a vision model so it can see the page."
+                        null -> "Make sure this model can read images. Vision models can see the page picture."
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (supports == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (modelsMatchEndpoint) {
+                val visionModels = remember(models) {
+                    models.filter { info -> AiModelCatalog.supportsImages(info.id, info) != false }
+                }
+                val filteredVision = remember(visionModels, visionQuery) {
+                    val q = visionQuery.trim().lowercase()
+                    if (q.isEmpty()) {
+                        visionModels
+                    } else {
+                        visionModels.filter { info ->
+                            info.id.lowercase().contains(q) || info.name.lowercase().contains(q)
+                        }
+                    }
+                }
+                if (visionModels.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = visionQuery,
+                        onValueChange = { visionQuery = it },
+                        label = { Text("Search vision models (${visionModels.size})") },
+                        placeholder = { Text("For example: gpt-4o, claude, gemini, llava") },
+                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (filteredVision.isEmpty()) {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "No vision model matches \"${visionQuery.trim()}\".",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 170.dp),
+                                contentPadding = PaddingValues(vertical = 4.dp),
+                            ) {
+                                items(filteredVision, key = { it.id }) { info ->
+                                    ModelRow(
+                                        info = info,
+                                        selected = info.id.equals(visionModel.trim(), ignoreCase = true),
+                                        onClick = {
+                                            visionModel = info.id
+                                            localError = null
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Surface(
                 color = MaterialTheme.colorScheme.secondaryContainer,
                 shape = RoundedCornerShape(14.dp),
@@ -450,7 +570,7 @@ fun AiSettingsDialog(
             if (settings.hasKey) {
                 TextButton(
                     onClick = {
-                        onSave(settings.endpoint, settings.model, null, true)
+                        onSave(settings.endpoint, settings.model, settings.visionModel, null, true)
                         onDismiss()
                     },
                 ) {

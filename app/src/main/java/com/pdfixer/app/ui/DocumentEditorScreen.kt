@@ -1,5 +1,8 @@
 package com.pdfixer.app.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -42,6 +45,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Search
@@ -74,10 +78,12 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -85,6 +91,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
@@ -98,12 +105,14 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import com.pdfixer.app.domain.model.ExportFormat
 import com.pdfixer.app.domain.model.PipelineStage
 import com.pdfixer.app.domain.model.ProgressInfo
 import com.pdfixer.app.domain.model.TextTool
 import com.pdfixer.app.domain.model.ThemeMode
 import com.pdfixer.app.engine.FindReplaceEngine
+import com.pdfixer.app.engine.PhotoDescriptions
 import com.pdfixer.app.engine.Spellchecker
 import com.pdfixer.app.engine.SuspectSpan
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +143,42 @@ fun DocumentEditorScreen(
     var showExport by remember { mutableStateOf(false) }
     var themeMenuOpen by remember { mutableStateOf(false) }
     var moreMenuOpen by remember { mutableStateOf(false) }
+
+    val context = LocalContext.current
+    val spellSuspects by produceState(
+        initialValue = emptyList<SuspectSpan>(),
+        key1 = state.editorText,
+        key2 = state.spellcheckEnabled,
+        key3 = state.aiRunning,
+    ) {
+        if (!state.spellcheckEnabled || state.aiRunning) {
+            value = emptyList()
+            return@produceState
+        }
+        delay(300)
+        val text = state.editorText
+        value = withContext(Dispatchers.Default) {
+            runCatching { Spellchecker.default().suspects(text) }.getOrDefault(emptyList())
+        }
+    }
+    val photoCandidates = remember(state.pages) {
+        state.pages.filter { PhotoDescriptions.looksLikePhotoPage(it) }
+    }
+    var photoBannerDismissed by remember(state.documentName) { mutableStateOf(false) }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    var askedNotification by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(state.aiRunning) {
+        if (state.aiRunning && !askedNotification && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                askedNotification = true
+                notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) viewModel.importPdf(uri)
@@ -262,6 +307,15 @@ fun DocumentEditorScreen(
                                     },
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Describe photos with AI") },
+                                    leadingIcon = { Icon(Icons.Rounded.PhotoCamera, contentDescription = null) },
+                                    enabled = state.hasDocument && !state.aiRunning && !state.importing,
+                                    onClick = {
+                                        moreMenuOpen = false
+                                        viewModel.openPhotoPicker()
+                                    },
+                                )
+                                DropdownMenuItem(
                                     text = { Text("AI settings") },
                                     leadingIcon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
                                     onClick = {
@@ -307,7 +361,17 @@ fun DocumentEditorScreen(
                     ImportStatusBar(state.processing)
                 }
                 if (state.spellcheckEnabled && state.hasDocument) {
-                    SpellcheckBar(count = state.spellcheckCount, onDisable = viewModel::toggleSpellcheck)
+                    SpellcheckBar(count = spellSuspects.size, onDisable = viewModel::toggleSpellcheck)
+                }
+                if (state.hasDocument && !state.importing && !state.aiRunning &&
+                    photoCandidates.isNotEmpty() && !photoBannerDismissed
+                ) {
+                    PhotoHintBanner(
+                        count = photoCandidates.size,
+                        visionModel = state.aiSettings.effectiveVisionModel,
+                        onDescribe = viewModel::openPhotoPicker,
+                        onDismiss = { photoBannerDismissed = true },
+                    )
                 }
                 Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
                     when {
@@ -320,7 +384,7 @@ fun DocumentEditorScreen(
                             onDpiChange = viewModel::onDpiChange,
                             onUpload = ::startUpload,
                         )
-                        else -> EditorPane(state = state, viewModel = viewModel)
+                        else -> EditorPane(state = state, viewModel = viewModel, suspects = spellSuspects)
                     }
                 }
             }
@@ -367,12 +431,27 @@ fun DocumentEditorScreen(
             )
         }
 
+        if (state.photoPickerOpen) {
+            PhotoPickerDialog(
+                state = state,
+                viewModel = viewModel,
+                onOpenSettings = { showAiSettings = true },
+            )
+        }
+
+        if (state.aiDonePrompt && !state.photoPickerOpen) {
+            AiDoneDialog(
+                onReturnToEditor = viewModel::chooseReturnToEditor,
+                onExport = viewModel::chooseExportAfterAi,
+            )
+        }
+
         if (showAiSettings) {
             AiSettingsDialog(
                 settings = state.aiSettings,
                 onDismiss = { showAiSettings = false },
-                onSave = { endpoint, model, apiKey, removeKey ->
-                    viewModel.saveAiSettings(endpoint, model, apiKey, removeKey)
+                onSave = { endpoint, model, visionModel, apiKey, removeKey ->
+                    viewModel.saveAiSettings(endpoint, model, visionModel, apiKey, removeKey)
                 },
                 models = state.aiModels,
                 modelsLoading = state.aiModelsLoading,
@@ -787,22 +866,7 @@ private fun SpellcheckBar(count: Int, onDisable: () -> Unit) {
 }
 
 @Composable
-private fun EditorPane(state: UiState, viewModel: MainViewModel) {
-    val suspects by produceState(
-        initialValue = emptyList<SuspectSpan>(),
-        key1 = state.editorText,
-        key2 = state.spellcheckEnabled,
-    ) {
-        if (!state.spellcheckEnabled) {
-            value = emptyList()
-            return@produceState
-        }
-        delay(300)
-        val text = state.editorText
-        value = withContext(Dispatchers.Default) {
-            runCatching { Spellchecker.default().suspects(text) }.getOrDefault(emptyList())
-        }
-    }
+private fun EditorPane(state: UiState, viewModel: MainViewModel, suspects: List<SuspectSpan>) {
     val matchRanges by produceState(
         initialValue = emptyList<IntRange>(),
         key1 = state.editorText,
@@ -986,13 +1050,13 @@ private fun EditorBottomBar(
             ) {
                 Button(
                     onClick = viewModel::openAiChat,
-                    enabled = !state.aiRunning,
+                    enabled = state.hasDocument,
                     modifier = Modifier.weight(1f).height(50.dp),
                     shape = RoundedCornerShape(14.dp),
                 ) {
                     Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Fix with AI")
+                    Text(if (state.aiRunning) "AI running" else "Fix with AI")
                 }
                 FilledTonalButton(
                     onClick = viewModel::openBoxPreview,
@@ -1224,6 +1288,94 @@ private fun ToolRow(icon: ImageVector, title: String, description: String, onCli
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+        }
+    }
+}
+
+// -------------------------------------------------------------------------
+// Photo hint and AI completion prompt
+// -------------------------------------------------------------------------
+
+@Composable
+private fun PhotoHintBanner(
+    count: Int,
+    visionModel: String,
+    onDescribe: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val label = if (count == 1) "1 page looks like a photo or diagram" else "$count pages look like photos or diagrams"
+    Surface(color = MaterialTheme.colorScheme.secondaryContainer) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.PhotoCamera,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.size(20.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+                Text(
+                    text = "Add searchable descriptions with the vision model ($visionModel).",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                )
+            }
+            Spacer(Modifier.width(6.dp))
+            FilledTonalButton(
+                onClick = onDescribe,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text("Describe")
+            }
+            IconButton(onClick = onDismiss) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Hide photo tip",
+                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AiDoneDialog(onReturnToEditor: () -> Unit, onExport: () -> Unit) {
+    AppDialog(
+        onDismissRequest = onReturnToEditor,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                Spacer(Modifier.width(8.dp))
+                Text("AI steps finished")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onReturnToEditor) { Text("Return to editor") }
+        },
+        confirmButton = {
+            Button(onClick = onExport) {
+                Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Export PDF")
+            }
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("All AI steps are done. The corrected text is in the editor and saved.")
+            Text(
+                text = "Return to the editor to review or edit the text. Choose Export PDF to check the text boxes and create the new PDF.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

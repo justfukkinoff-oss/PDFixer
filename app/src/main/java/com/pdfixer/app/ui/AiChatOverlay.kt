@@ -21,7 +21,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -34,6 +33,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Send
@@ -96,7 +96,8 @@ fun AiChatOverlay(
         lastMessage?.progressLabel,
     ) {
         if (messages.isNotEmpty()) {
-            listState.scrollToItem(messages.lastIndex)
+            // Item 0 is the photo description card, so message i sits at item i + 1.
+            listState.scrollToItem(messages.size)
         }
     }
 
@@ -130,7 +131,7 @@ fun AiChatOverlay(
                     )
                     Text(
                         text = if (state.aiSettings.hasKey) {
-                            "${state.aiSettings.providerName} · ${state.aiSettings.model}"
+                            "${state.aiSettings.providerName} · text: ${state.aiSettings.model} · photos: ${state.aiSettings.effectiveVisionModel}"
                         } else {
                             "No AI key saved yet"
                         },
@@ -184,6 +185,13 @@ fun AiChatOverlay(
                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                item(key = "photo_card") {
+                    PhotoDescribeCard(
+                        state = state,
+                        onChoosePages = viewModel::openPhotoPicker,
+                        onOpenSettings = onOpenSettings,
+                    )
+                }
                 if (messages.isEmpty()) {
                     item(key = "empty") { ChatEmptyHint() }
                 }
@@ -231,33 +239,71 @@ fun AiChatOverlay(
                 }
             }
 
+            val photoSession = state.photoSession
+            if (!state.aiRunning && photoSession != null && state.pendingPhotoParts > 0) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${photoSession.completedCount} of ${photoSession.items.size} photo pages described",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            val pending = state.pendingPhotoParts
+                            Text(
+                                text = "Retry sends only the $pending remaining ${if (pending == 1) "page" else "pages"}. Finished descriptions are already saved in the editor.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(onClick = viewModel::retryPhotoSession) {
+                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Retry photos")
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider()
             Text(
-                text = "Quick fixes",
+                text = "Quick fix",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 4.dp),
             )
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 12.dp),
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                items(AiCleanupPresets.textPresets, key = { it.id }) { preset ->
-                    AssistChip(
-                        onClick = {
-                            if (!state.aiRunning) viewModel.sendAiInstruction(preset.instruction)
-                        },
-                        enabled = !state.aiRunning,
-                        label = { Text(preset.title, maxLines = 1) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.AutoFixHigh,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                    )
-                }
+                AssistChip(
+                    onClick = { input = AiCleanupPresets.DEFAULT_PROMPT },
+                    enabled = !state.aiRunning,
+                    label = { Text(AiCleanupPresets.DEFAULT_TITLE, maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    },
+                )
+                Text(
+                    text = "Loads the prompt into the box below. Edit it or add your own tasks before you send.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                )
             }
             Spacer(Modifier.height(6.dp))
             Row(
@@ -270,9 +316,9 @@ fun AiChatOverlay(
                     enabled = !state.aiRunning,
                     modifier = Modifier.weight(1f),
                     placeholder = {
-                        Text(if (state.aiRunning) "AI is working…" else "Tell the AI what to fix…")
+                        Text(if (state.aiRunning) "AI is working…" else "Type or edit the fix instruction…")
                     },
-                    maxLines = 4,
+                    maxLines = 5,
                     shape = RoundedCornerShape(16.dp),
                 )
                 Spacer(Modifier.width(8.dp))
@@ -329,7 +375,7 @@ private fun ChatEmptyHint() {
         )
         Spacer(Modifier.height(6.dp))
         Text(
-            text = "Pick a quick fix below or type your own instruction. The corrected text streams straight into the editor and is saved as it arrives. If a call stops early, Retry sends only the parts that are not done yet.",
+            text = "Tap Fix OCR text below to load the prompt into the box. Edit it or add your own tasks, then send. The corrected text streams straight into the editor and is saved as it arrives. If a call stops early, Retry sends only the parts that are not done yet.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -340,11 +386,78 @@ private fun ChatEmptyHint() {
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         ) {
             Text(
-                text = "Only the document text goes to your provider. The page images stay on this device. The reply is checked for missing pages before it is kept.",
+                text = "Text fixes send only the document text. Photo descriptions send only the page images you pick. Nothing else leaves this device. AI runs keep going while you use other apps, and the reply is checked for missing pages before it is kept.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(10.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun PhotoDescribeCard(
+    state: UiState,
+    onChoosePages: () -> Unit,
+    onOpenSettings: () -> Unit,
+) {
+    val visionModel = state.aiSettings.effectiveVisionModel
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.secondary,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoCamera,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSecondary,
+                        modifier = Modifier.padding(7.dp).size(18.dp),
+                    )
+                }
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Describe photos & diagrams",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    )
+                    Text(
+                        text = if (!state.hasDocument) {
+                            "Upload a PDF first."
+                        } else if (!state.aiSettings.hasKey) {
+                            "Add an AI key, then send page images to your vision model."
+                        } else {
+                            "Send page images to $visionModel and add the description to each page as searchable text."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.88f),
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            if (!state.aiSettings.hasKey) {
+                Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
+                    Text("Add AI key to describe photos")
+                }
+            } else {
+                FilledTonalButton(
+                    onClick = onChoosePages,
+                    enabled = state.hasDocument && !state.aiRunning,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Pick photo pages")
+                }
+            }
         }
     }
 }

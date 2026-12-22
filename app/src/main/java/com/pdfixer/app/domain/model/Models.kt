@@ -176,8 +176,13 @@ data class SelectionInfo(
 data class AiSettings(
     val endpoint: String = DEFAULT_ENDPOINT,
     val model: String = DEFAULT_MODEL,
+    /** Model used only for photo and diagram descriptions. It must read images. */
+    val visionModel: String = "",
     val hasKey: Boolean = false,
 ) {
+    /** Vision model to use. Falls back to the text model when none is set. */
+    val effectiveVisionModel: String get() = visionModel.trim().ifEmpty { model }
+
     val providerName: String
         get() = PROVIDERS.firstOrNull { it.endpoint.equals(endpoint.trim(), ignoreCase = true) }?.name ?: "Custom provider"
 
@@ -266,6 +271,33 @@ data class AiSession(
     val pendingCount: Int get() = chunks.count { it.status == ChunkStatus.PENDING }
 }
 
+/** One page waiting for an AI photo description. */
+data class PhotoChunk(
+    val id: Int,
+    val pageIndex: Int,
+    val sectionIndex: Int,
+    val description: String = "",
+    val status: ChunkStatus = ChunkStatus.PENDING,
+    val error: String? = null,
+)
+
+/**
+ * State of one photo description run. Each page is sent once. Completed pages
+ * stay in the editor text and are never sent again on retry.
+ */
+data class PhotoSession(
+    val id: String,
+    val instruction: String,
+    val items: List<PhotoChunk>,
+    val status: SessionStatus = SessionStatus.PAUSED,
+    val model: String = "",
+    val messageId: Long = 0L,
+    val error: String? = null,
+) {
+    val completedCount: Int get() = items.count { it.status == ChunkStatus.DONE }
+    val pendingCount: Int get() = items.count { it.status == ChunkStatus.PENDING }
+}
+
 /** Saved to disk for draft recovery. */
 data class ProjectDraft(
     val version: Int = DRAFT_VERSION,
@@ -275,6 +307,7 @@ data class ProjectDraft(
     val currentPageIndex: Int = 0,
     val editorText: String = "",
     val aiSession: AiSession? = null,
+    val photoSession: PhotoSession? = null,
     val updatedAt: Long = System.currentTimeMillis(),
 ) {
     companion object {

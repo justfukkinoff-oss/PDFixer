@@ -100,11 +100,45 @@ object DocumentTextCodec {
                 lines = page.lines.mapIndexed { index, old -> old.copy(text = cleaned[index]) },
             )
         }
+        if (cleaned.isEmpty()) {
+            // Every line was removed (for example a page that held only a header).
+            if (page.lines.isEmpty()) return page
+            return page.copy(lines = emptyList(), layoutFallback = true)
+        }
+        // Keep the old box of every line that still matches, so removed headers
+        // do not pull the remaining text to the top of the page.
         val newLines = LineLayout.autoPlaced(page.lines, cleaned, page.index, "doc")
         return page.copy(
             lines = newLines,
             layoutFallback = true,
         )
+    }
+
+    /**
+     * Adds [newLines] at the end of one page section, with one blank line before
+     * them. Returns null when the section does not exist or the new lines are
+     * blank. Page marker lines in the new text are made harmless.
+     */
+    fun appendToSection(text: String, sectionIndex: Int, newLines: List<String>): String? {
+        val clean = newLines
+            .flatMap { it.replace("\r\n", "\n").replace('\r', '\n').split("\n") }
+            .map { line ->
+                val trimmed = line.replace('\t', ' ').trimEnd()
+                if (isPageMarker(trimmed)) trimmed.trim().trim('=').trim() else trimmed
+            }
+            .dropWhile { it.isBlank() }
+            .dropLastWhile { it.isBlank() }
+        if (clean.isEmpty()) return null
+        val sections = parsePageSections(text)
+        if (sectionIndex !in sections.indices) return null
+        val target = sections[sectionIndex]
+        val body = target.lines.toMutableList()
+        while (body.isNotEmpty() && body.last().isBlank()) body.removeAt(body.lastIndex)
+        if (body.isNotEmpty()) body += ""
+        body += clean
+        val updated = sections.toMutableList()
+        updated[sectionIndex] = target.copy(lines = body)
+        return joinPageSections(updated)
     }
 
     // ---------------------------------------------------------------------

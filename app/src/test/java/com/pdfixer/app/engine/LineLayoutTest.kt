@@ -85,4 +85,81 @@ class LineLayoutTest {
         assertEquals(1f, huge.right, 0.0001f)
         assertEquals(1f, huge.bottom, 0.0001f)
     }
+
+    @Test
+    fun removingFirstLinesKeepsTheBoxesOfTheRemainingLines() {
+        val old = oldLines(5)
+        val newTexts = listOf("Line 2", "Line 3", "Line 4")
+        val boxes = LineLayout.alignBoxes(old, newTexts)
+
+        assertEquals(3, boxes.size)
+        assertEquals(old[2].box, boxes[0])
+        assertEquals(old[3].box, boxes[1])
+        assertEquals(old[4].box, boxes[2])
+    }
+
+    @Test
+    fun newLineIsPlacedBetweenItsNeighboursWithoutMovingThem() {
+        val old = oldLines(3)
+        val boxes = LineLayout.alignBoxes(old, listOf("Line 0", "A new line", "Line 1", "Line 2"))
+
+        assertEquals(4, boxes.size)
+        assertEquals(old[0].box, boxes[0])
+        assertEquals(old[1].box, boxes[2])
+        assertEquals(old[2].box, boxes[3])
+        val inserted = boxes[1]
+        assertTrue("Inserted line should sit below Line 0", inserted.top >= old[0].box.bottom - 0.0001f)
+        assertTrue("Inserted line should sit above Line 1", inserted.bottom <= old[1].box.top + 0.0001f)
+        assertTrue(inserted.isUsable())
+    }
+
+    @Test
+    fun fullyRewrittenPageStillGetsUsableBoxes() {
+        val old = oldLines(3)
+        val boxes = LineLayout.alignBoxes(old, listOf("Completely", "different", "words", "here"))
+
+        assertEquals(4, boxes.size)
+        var previousTop = -1f
+        for (box in boxes) {
+            assertTrue(box.isUsable())
+            assertTrue(box.top > previousTop)
+            assertEquals(0.1f, box.left, 0.0001f)
+            assertEquals(0.9f, box.right, 0.0001f)
+            previousTop = box.top
+        }
+        assertTrue(LineLayout.alignBoxes(old, emptyList()).isEmpty())
+    }
+
+    @Test
+    fun movingAVerticalBoxLocksItsSideEdgesToTheTextColumn() {
+        val box = NormalizedBox(0.2f, 0.2f, 0.6f, 0.25f)
+        val moved = BoxEditor.moveVertical(box, -0.1f, 0.05f, 0.95f)
+
+        assertEquals(0.05f, moved.left, 0.0001f)
+        assertEquals(0.95f, moved.right, 0.0001f)
+        assertEquals(0.1f, moved.top, 0.0001f)
+        assertEquals(0.15f, moved.bottom, 0.0001f)
+
+        val clamped = BoxEditor.moveVertical(box, 5f, 0.05f, 0.95f)
+        assertEquals(1f, clamped.bottom, 0.0001f)
+        assertEquals(0.05f, clamped.left, 0.0001f)
+        assertEquals(0.95f, clamped.right, 0.0001f)
+    }
+
+    @Test
+    fun resizingAVerticalBoxChangesOnlyItsHeightAndKeepsTheSidesLocked() {
+        val box = NormalizedBox(0.2f, 0.2f, 0.6f, 0.3f)
+        val taller = BoxEditor.resizeVertical(box, 0.1f, 0.05f, 0.95f)
+
+        assertEquals(0.05f, taller.left, 0.0001f)
+        assertEquals(0.95f, taller.right, 0.0001f)
+        assertEquals(0.2f, taller.top, 0.0001f)
+        assertEquals(0.4f, taller.bottom, 0.0001f)
+
+        val tiny = BoxEditor.resizeVertical(box, -5f, 0.05f, 0.95f)
+        assertEquals(0.2f, tiny.top, 0.0001f)
+        assertEquals(0.2f + BoxEditor.MIN_HEIGHT, tiny.bottom, 0.0001f)
+        assertEquals(0.05f, tiny.left, 0.0001f)
+        assertEquals(0.95f, tiny.right, 0.0001f)
+    }
 }

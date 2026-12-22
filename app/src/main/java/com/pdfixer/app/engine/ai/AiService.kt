@@ -99,6 +99,7 @@ interface AiService {
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit = {},
+        onStream: (AiStreamUpdate) -> Unit = {},
     ): String
 
     /** Sends a tiny request to check the endpoint, model and key. */
@@ -249,6 +250,7 @@ class OpenAiCompatibleAiService(
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit,
+        onStream: (AiStreamUpdate) -> Unit,
     ): String {
         val userText = buildString {
             append("Look at the attached page image.\n\n")
@@ -262,6 +264,7 @@ class OpenAiCompatibleAiService(
             userText = userText,
             images = listOf(pageImageJpeg),
             onProgress = onProgress,
+            onStream = onStream,
         )
         return AiRuleParser.parseDescription(reply)
     }
@@ -355,7 +358,7 @@ class OpenAiCompatibleAiService(
                     AiModelCatalog.looksLikeImageRejected(e.body)
                 ) {
                     throw AiException(
-                        "This model did not accept the page image. Pick a vision model in AI settings for page-image cleanup, or use the text-only fixes below.",
+                        "This model did not accept the page image. Pick a vision model under Photo description model in AI settings, or use the text fixes.",
                     )
                 }
                 if (e.code == 400 && AiModelCatalog.looksLikeContextTooLong(e.body)) {

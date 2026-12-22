@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
 import com.pdfixer.app.data.DraftStore
 import com.pdfixer.app.domain.model.AiChunk
 import com.pdfixer.app.domain.model.AiModelInfo
@@ -17,12 +16,15 @@ import com.pdfixer.app.domain.model.ChunkStatus
 import com.pdfixer.app.domain.model.ExportFormat
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
+import com.pdfixer.app.domain.model.PhotoChunk
+import com.pdfixer.app.domain.model.PhotoSession
 import com.pdfixer.app.domain.model.PipelineStage
 import com.pdfixer.app.domain.model.ProgressInfo
 import com.pdfixer.app.domain.model.ProjectDraft
 import com.pdfixer.app.domain.model.SessionStatus
 import com.pdfixer.app.domain.model.TextTool
 import com.pdfixer.app.domain.model.ThemeMode
+import com.pdfixer.app.engine.AiImageEncoder
 import com.pdfixer.app.engine.BoxDragMode
 import com.pdfixer.app.engine.BoxEditor
 import com.pdfixer.app.engine.CleanupEngine
@@ -30,6 +32,7 @@ import com.pdfixer.app.engine.DocumentTextCodec
 import com.pdfixer.app.engine.FindOptions
 import com.pdfixer.app.engine.FindReplaceEngine
 import com.pdfixer.app.engine.LineLayout
+import com.pdfixer.app.engine.PhotoDescriptions
 import com.pdfixer.app.engine.Spellchecker
 import com.pdfixer.app.engine.TextExporter
 import com.pdfixer.app.engine.ai.AiContextTooLongException
@@ -74,7 +77,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val aiService: AiService = OpenAiCompatibleAiService()
     private val appPrefs = application.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
 
-    private val _uiState = MutableStateFlow(UiState())
+    private val _uiState: MutableStateFlow<UiState> = EditorSession.state
     val uiState: StateFlow<UiState> = _uiState.asStateFlow()
 
     private data class TextSnapshot(val text: String, val pages: List<PdfPage>)
@@ -83,18 +86,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val redoStack = ArrayDeque<TextSnapshot>()
     private var lastTypingKey: String? = null
     private var lastTypingAt = 0L
-    private var messageCounter = 0L
-    private var chatMessageCounter = 0L
-    private var aiGeneration = 0L
     private var lastDraftSaveAt = 0L
-
-    private var processingJob: Job? = null
-    private var exportJob: Job? = null
-    private var aiJob: Job? = null
-    private var modelsJob: Job? = null
-    private var saveJob: Job? = null
-    private var syncJob: Job? = null
-    private var spellJob: Job? = null
 
     private data class ImportResult(
         val pages: List<PdfPage>,
@@ -104,7 +96,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     init {
-        initialize()
+        if (!EditorSession.initialized) {
+            EditorSession.initialized = true
+            EditorSession.app = application
+            initialize()
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -112,12 +108,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------
 
     private fun initialize() {
-        viewModelScope.launch {
+        EditorSession.scope.launch {
             val loaded = withContext(ioDispatcher) {
                 val endpoint = appPrefs.getString(KEY_ENDPOINT, null)?.takeIf { it.isNotBlank() } ?: AiSettings.DEFAULT_ENDPOINT
                 val model = appPrefs.getString(KEY_MODEL, null)?.takeIf { it.isNotBlank() } ?: AiSettings.DEFAULT_MODEL
+                val visionModel = appPrefs.getString(KEY_VISION_MODEL, null)?.takeIf { it.isNotBlank() }.orEmpty()
                 val hasKey = runCatching { secureKeyStore.hasApiKey() }.getOrDefault(false)
-                val settings = AiSettings(endpoint = endpoint, model = model, hasKey = hasKey)
+                val settings = AiSettings(endpoint = endpoint, model = model, visionModel = visionModel, hasKey = hasKey)
                 val draft = runCatching { draftStore.loadDraft() }.getOrNull()
                 val themeName = appPrefs.getString(KEY_THEME, ThemeMode.DARK.name) ?: ThemeMode.DARK.name
                 val themeMode = runCatching { ThemeMode.valueOf(themeName) }.getOrDefault(ThemeMode.DARK)
@@ -130,7 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val messages = ArrayList<AiChatMessage>()
                 val session: AiSession? = savedSession?.let { saved ->
                     // Keep restored message ids unique, so retry updates only the AI reply.
-                    if (saved.messageId > chatMessageCounter) chatMessageCounter = saved.messageId
+                    if (saved.messageId > EditorSession.chatMessageCounter) EditorSession.chatMessageCounter = saved.messageId
                     val paused = saved.copy(
                         status = if (saved.status == SessionStatus.RUNNING) SessionStatus.PAUSED else saved.status,
                         messageId = saved.messageId.takeIf { it != 0L } ?: nextChatId(),
@@ -155,6 +152,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                     paused
                 }
+                val savedPhoto = draft.photoSession
+                val photoSession: PhotoSession? = savedPhoto?.let { saved ->
+                    if (saved.messageId > EditorSession.chatMessageCounter) EditorSession.chatMessageCounter = saved.messageId
+                    val paused = saved.copy(
+                        status = if (saved.status == SessionStatus.RUNNING) SessionStatus.PAUSED else saved.status,
+                        messageId = saved.messageId.takeIf { it != 0L } ?: nextChatId(),
+                    )
+                    val done = paused.completedCount
+                    val total = paused.items.size
+                    val pending = total - done
+                    messages += AiChatMessage(
+                        id = nextChatId(),
+                        role = ChatRole.USER,
+                        text = "Describe photos on pages ${paused.items.joinToString(", ") { it.pageIndex.toString() }}",
+                    )
+                    messages += AiChatMessage(
+                        id = paused.messageId,
+                        role = ChatRole.ASSISTANT,
+                        text = "Photo descriptions restored from your draft. Finished descriptions are in the editor and saved.",
+                        isStreaming = false,
+                        progressLabel = if (pending > 0) "$done of $total photo pages described · $pending left" else "$done of $total photo pages described",
+                        canRetry = pending > 0,
+                        completedChunks = done,
+                        totalChunks = total,
+                    )
+                    paused
+                }
                 // A half-streamed part is not saved as corrected: put its original text back.
                 val text = revertPendingChunks(savedText, session)
                 _uiState.update {
@@ -168,6 +192,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         editorText = text,
                         draftRecovered = true,
                         aiSession = session,
+                        photoSession = photoSession,
                         aiMessages = messages,
                         message = "Draft restored. Your edits are safe.",
                         messageId = nextMessageId(),
@@ -205,20 +230,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------
 
     fun cancelProcessing() {
-        processingJob?.cancel()
+        EditorSession.processingJob?.cancel()
     }
 
     fun importPdf(uri: Uri) {
         val state = _uiState.value
         if (state.importing) return
         val dpi = state.dpi.coerceIn(200, 300)
-        processingJob?.cancel()
-        exportJob?.cancel()
-        aiJob?.cancel()
-        saveJob?.cancel()
-        syncJob?.cancel()
-        spellJob?.cancel()
-        aiGeneration += 1
+        EditorSession.processingJob?.cancel()
+        EditorSession.exportJob?.cancel()
+        EditorSession.aiJob?.cancel()
+        EditorSession.photoJob?.cancel()
+        EditorSession.saveJob?.cancel()
+        EditorSession.syncJob?.cancel()
+        AiRunService.stop(app)
+        EditorSession.aiGeneration += 1
         undoStack.clear()
         redoStack.clear()
         lastTypingKey = null
@@ -235,12 +261,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 findError = null,
                 findMatchCount = 0,
                 spellcheckEnabled = false,
-                spellcheckCount = 0,
                 aiChatOpen = false,
                 aiMessages = emptyList(),
                 aiSession = null,
+                photoSession = null,
+                photoPickerOpen = false,
                 aiRunning = false,
                 aiStatus = null,
+                aiDonePrompt = false,
                 boxPreviewOpen = false,
                 exportProgress = null,
                 draftRecovered = false,
@@ -254,7 +282,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
 
-        processingJob = viewModelScope.launch {
+        EditorSession.processingJob = EditorSession.scope.launch {
             var documentName = "Document"
             try {
                 val result = withContext(ioDispatcher) {
@@ -336,6 +364,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
+                    // OCR is finished. Release the recognizer's native memory until the next import.
+                    runCatching { ocrEngine.close() }
                     val draft = ProjectDraft(
                         documentName = documentName,
                         dpi = dpi,
@@ -345,7 +375,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     draftStore.saveDraft(draft)
                     ImportResult(pages, blankPages, emptyPages, totalLines)
                 }
-                processingJob = null
+                EditorSession.processingJob = null
                 val pages = result.pages
                 val text = DocumentTextCodec.encode(pages)
                 val notes = buildList {
@@ -368,10 +398,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         messageId = nextMessageId(),
                     )
                 }
-                scheduleDraftSave(immediate = true)
             } catch (ce: CancellationException) {
+                runCatching { ocrEngine.close() }
                 withContext(NonCancellable + ioDispatcher) { runCatching { draftStore.deleteDraft() } }
-                processingJob = null
+                EditorSession.processingJob = null
                 _uiState.update {
                     it.copy(
                         importing = false,
@@ -386,8 +416,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (e: Exception) {
+                runCatching { ocrEngine.close() }
                 withContext(NonCancellable + ioDispatcher) { runCatching { draftStore.deleteDraft() } }
-                processingJob = null
+                EditorSession.processingJob = null
                 _uiState.update {
                     it.copy(
                         importing = false,
@@ -411,14 +442,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Discards the current draft and returns to the empty editor. The original file is untouched. */
     fun startOver() {
-        processingJob?.cancel()
-        exportJob?.cancel()
-        aiJob?.cancel()
-        modelsJob?.cancel()
-        saveJob?.cancel()
-        syncJob?.cancel()
-        spellJob?.cancel()
-        aiGeneration += 1
+        EditorSession.processingJob?.cancel()
+        EditorSession.exportJob?.cancel()
+        EditorSession.aiJob?.cancel()
+        EditorSession.photoJob?.cancel()
+        EditorSession.modelsJob?.cancel()
+        EditorSession.saveJob?.cancel()
+        EditorSession.syncJob?.cancel()
+        AiRunService.stop(app)
+        EditorSession.aiGeneration += 1
         undoStack.clear()
         redoStack.clear()
         lastTypingKey = null
@@ -437,19 +469,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 findError = null,
                 findMatchCount = 0,
                 spellcheckEnabled = false,
-                spellcheckCount = 0,
                 aiChatOpen = false,
                 aiMessages = emptyList(),
                 aiSession = null,
+                photoSession = null,
+                photoPickerOpen = false,
                 aiRunning = false,
                 aiStatus = null,
+                aiDonePrompt = false,
                 boxPreviewOpen = false,
                 exportProgress = null,
                 draftRecovered = false,
                 message = null,
             )
         }
-        viewModelScope.launch(ioDispatcher) { runCatching { draftStore.deleteDraft() } }
+        EditorSession.scope.launch(ioDispatcher) { runCatching { draftStore.deleteDraft() } }
     }
 
     // ---------------------------------------------------------------------
@@ -460,12 +494,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _uiState.value
         if (state.pages.isEmpty() || state.importing) return
         if (immediate) {
-            saveJob?.cancel()
-            saveJob = viewModelScope.launch { saveDraftLoop(startDelayMs = 0L) }
+            EditorSession.saveJob?.cancel()
+            EditorSession.saveJob = EditorSession.scope.launch { saveDraftLoop(startDelayMs = 0L) }
             return
         }
-        if (saveJob?.isActive == true) return
-        saveJob = viewModelScope.launch { saveDraftLoop(startDelayMs = 250L) }
+        if (EditorSession.saveJob?.isActive == true) return
+        EditorSession.saveJob = EditorSession.scope.launch { saveDraftLoop(startDelayMs = 250L) }
     }
 
     /**
@@ -487,6 +521,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 currentPageIndex = 0,
                 editorText = snapshot.editorText,
                 aiSession = snapshot.aiSession,
+                photoSession = snapshot.photoSession,
                 updatedAt = System.currentTimeMillis(),
             )
             withContext(NonCancellable + ioDispatcher) {
@@ -497,6 +532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val unchanged = after.editorText == snapshot.editorText &&
                 after.pages == snapshot.pages &&
                 after.aiSession == snapshot.aiSession &&
+                after.photoSession == snapshot.photoSession &&
                 after.documentName == snapshot.documentName
             if (unchanged) return
             val since = SystemClock.elapsedRealtime() - lastDraftSaveAt
@@ -516,11 +552,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             now - lastTypingAt <= TYPING_COALESCE_MS
         if (!coalesce) {
             undoStack.addLast(TextSnapshot(state.editorText, state.pages))
-            while (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+            trimHistory(undoStack)
             redoStack.clear()
         }
         lastTypingKey = coalesceKey
         lastTypingAt = if (coalesceKey != null) now else 0L
+    }
+
+    /** Limits undo history by step count and by total text held in memory. */
+    private fun trimHistory(stack: ArrayDeque<TextSnapshot>) {
+        var chars = 0L
+        for (snapshot in stack) chars += snapshot.text.length
+        while (stack.isNotEmpty() && (stack.size > MAX_HISTORY || (chars > MAX_HISTORY_CHARS && stack.size > 1))) {
+            val removed = stack.removeFirst()
+            chars -= removed.text.length
+        }
     }
 
     fun onEditorTextChange(text: String) {
@@ -536,7 +582,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (_uiState.value.findOpen) refreshFindState(text)
-        if (_uiState.value.spellcheckEnabled) scheduleSpellcheck()
         schedulePagesSync()
         scheduleDraftSave()
     }
@@ -558,7 +603,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (_uiState.value.findOpen) refreshFindState(newText)
-        if (_uiState.value.spellcheckEnabled) scheduleSpellcheck()
         schedulePagesSync(0)
         scheduleDraftSave(immediate = true)
         if (message != null) postMessage(message)
@@ -566,8 +610,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Maps edited text back onto the pages in the background, then saves the draft. */
     private fun schedulePagesSync(delayMs: Long = 450L) {
-        syncJob?.cancel()
-        syncJob = viewModelScope.launch {
+        EditorSession.syncJob?.cancel()
+        EditorSession.syncJob = EditorSession.scope.launch {
             if (delayMs > 0) delay(delayMs)
             val snapshot = _uiState.value
             if (snapshot.pages.isEmpty() || snapshot.importing || snapshot.aiRunning) return@launch
@@ -598,10 +642,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.aiRunning || state.importing) return
         val previous = undoStack.removeLastOrNull() ?: return
         redoStack.addLast(TextSnapshot(state.editorText, state.pages))
-        while (redoStack.size > MAX_HISTORY) redoStack.removeFirst()
+        trimHistory(redoStack)
         lastTypingKey = null
         lastTypingAt = 0L
-        syncJob?.cancel()
+        EditorSession.syncJob?.cancel()
         _uiState.update {
             it.copy(
                 editorText = previous.text,
@@ -611,7 +655,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (_uiState.value.findOpen) refreshFindState(previous.text)
-        if (_uiState.value.spellcheckEnabled) scheduleSpellcheck()
         schedulePagesSync(0)
         scheduleDraftSave(immediate = true)
         postMessage("Undone.")
@@ -622,10 +665,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.aiRunning || state.importing) return
         val next = redoStack.removeLastOrNull() ?: return
         undoStack.addLast(TextSnapshot(state.editorText, state.pages))
-        while (undoStack.size > MAX_HISTORY) undoStack.removeFirst()
+        trimHistory(undoStack)
         lastTypingKey = null
         lastTypingAt = 0L
-        syncJob?.cancel()
+        EditorSession.syncJob?.cancel()
         _uiState.update {
             it.copy(
                 editorText = next.text,
@@ -635,7 +678,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (_uiState.value.findOpen) refreshFindState(next.text)
-        if (_uiState.value.spellcheckEnabled) scheduleSpellcheck()
         schedulePagesSync(0)
         scheduleDraftSave(immediate = true)
         postMessage("Redone.")
@@ -675,22 +717,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleSpellcheck() {
         val next = !_uiState.value.spellcheckEnabled
-        _uiState.update { it.copy(spellcheckEnabled = next, spellcheckCount = 0) }
-        if (next) scheduleSpellcheck() else spellJob?.cancel()
-    }
-
-    private fun scheduleSpellcheck() {
-        spellJob?.cancel()
-        val text = _uiState.value.editorText
-        spellJob = viewModelScope.launch {
-            delay(350)
-            val count = withContext(Dispatchers.Default) {
-                runCatching { Spellchecker.default().suspects(text).size }.getOrDefault(0)
-            }
-            _uiState.update {
-                if (it.spellcheckEnabled && it.editorText == text) it.copy(spellcheckCount = count) else it
-            }
-        }
+        _uiState.update { it.copy(spellcheckEnabled = next) }
     }
 
     fun openFind() {
@@ -771,26 +798,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun openBoxPreview() {
         val state = _uiState.value
         if (state.pages.isEmpty() || state.aiRunning || state.importing) return
-        viewModelScope.launch {
+        EditorSession.scope.launch {
             syncedPages()
             _uiState.update { it.copy(boxPreviewOpen = true) }
         }
+    }
+
+    /** Closes the "AI fix finished" question and stays in the editor. */
+    fun chooseReturnToEditor() {
+        _uiState.update { it.copy(aiDonePrompt = false) }
+    }
+
+    /** Closes the "AI fix finished" question and opens the PDF preview / export screen. */
+    fun chooseExportAfterAi() {
+        _uiState.update { it.copy(aiDonePrompt = false) }
+        openBoxPreview()
     }
 
     fun closeBoxPreview() {
         _uiState.update { it.copy(boxPreviewOpen = false) }
     }
 
-    /** Moves or resizes one text box in the page preview. Deltas are page-normalized. */
+    /** Moves one text box up or down, or changes its height, in the page preview. Horizontal moves are ignored so boxes stay aligned side to side. */
     fun dragLineBox(pageIndex: Int, lineId: String, mode: BoxDragMode, dxNorm: Float, dyNorm: Float) {
         val state = _uiState.value
         if (state.importing || state.aiRunning) return
         if (dxNorm == 0f && dyNorm == 0f) return
         val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
         val line = page.lines.firstOrNull { it.id == lineId } ?: return
+        // Side edges stay locked to the page text column. Drags move a box up or
+        // down, and the corner handle changes only its height.
+        val (columnLeft, columnRight) = LineLayout.textColumn(page.lines)
         val newBox = when (mode) {
-            BoxDragMode.MOVE -> BoxEditor.move(line.box, dxNorm, dyNorm)
-            BoxDragMode.RESIZE -> BoxEditor.resize(line.box, dxNorm, dyNorm)
+            BoxDragMode.MOVE -> BoxEditor.moveVertical(line.box, dyNorm, columnLeft, columnRight)
+            BoxDragMode.RESIZE -> BoxEditor.resizeVertical(line.box, dyNorm, columnLeft, columnRight)
         }
         if (newBox == line.box) return
         pushUndo("box:$pageIndex:$lineId")
@@ -829,7 +870,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
         if (page.lines.isEmpty()) return
         pushUndo(null)
-        val newLines = LineLayout.autoPlaced(page.lines, page.lines.map { it.text }, page.index, "reset")
+        val newLines = LineLayout.spread(page.lines, page.lines.map { it.text }, page.index, "reset")
         val newPages = state.pages.map { if (it.index == pageIndex) it.copy(lines = newLines, layoutFallback = true) else it }
         _uiState.update {
             it.copy(
@@ -863,8 +904,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val documentName = state.documentName.ifBlank { "Cleaned document" }
         val textAtStart = state.editorText
-        exportJob?.cancel()
-        exportJob = viewModelScope.launch {
+        EditorSession.exportJob?.cancel()
+        EditorSession.exportJob = EditorSession.scope.launch {
             _uiState.update {
                 it.copy(
                     exportProgress = ProgressInfo(
@@ -930,7 +971,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         output.flush()
                     }
                 }
-                exportJob = null
+                EditorSession.exportJob = null
                 val doneMessage = when (format) {
                     ExportFormat.PDF -> "New PDF saved. Your original file was not changed."
                     ExportFormat.TXT -> "Text file saved. Your original PDF was not changed."
@@ -940,11 +981,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(exportProgress = null, message = doneMessage, messageId = nextMessageId())
                 }
             } catch (ce: CancellationException) {
-                exportJob = null
+                EditorSession.exportJob = null
                 _uiState.update { it.copy(exportProgress = null) }
                 postMessage("Export stopped. The selected file may be incomplete.")
             } catch (e: Exception) {
-                exportJob = null
+                EditorSession.exportJob = null
                 _uiState.update { it.copy(exportProgress = null) }
                 postMessage("Export failed: ${e.message?.takeIf { it.isNotBlank() } ?: "unknown error"}")
             }
@@ -952,7 +993,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun cancelExport() {
-        exportJob?.cancel()
+        EditorSession.exportJob?.cancel()
     }
 
     // ---------------------------------------------------------------------
@@ -999,9 +1040,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        aiJob?.cancel()
-        aiGeneration += 1
-        val generation = aiGeneration
+        EditorSession.aiJob?.cancel()
+        EditorSession.aiGeneration += 1
+        val generation = EditorSession.aiGeneration
         val userId = nextChatId()
         val assistantId = nextChatId()
         val baseText = state.editorText
@@ -1037,6 +1078,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 aiChatOpen = true,
+                photoPickerOpen = false,
+                aiDonePrompt = false,
                 aiRunning = true,
                 aiSession = session,
                 aiStatus = "Part 1 of $partCount · streaming into editor",
@@ -1056,17 +1099,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDraftSave(immediate = true)
+        AiRunService.start(
+            app,
+            "AI fix is running",
+            "Part 1 of $partCount · corrected text is saved as it arrives.",
+        )
 
-        aiJob = viewModelScope.launch {
+        EditorSession.aiJob = EditorSession.scope.launch {
             try {
                 val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
                     ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
                 runAiSession(generation, assistantId, key)
             } catch (ce: CancellationException) {
-                if (generation == aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
+                if (generation == EditorSession.aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
                 throw ce
             } catch (e: Exception) {
-                if (generation == aiGeneration) {
+                if (generation == EditorSession.aiGeneration) {
                     finishAiWithError(assistantId, e.message?.takeIf { it.isNotBlank() } ?: "The AI request failed. Try again.")
                 }
             }
@@ -1074,7 +1122,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopAi() {
-        if (_uiState.value.aiRunning) aiJob?.cancel()
+        if (!_uiState.value.aiRunning) return
+        EditorSession.aiJob?.cancel()
+        EditorSession.photoJob?.cancel()
     }
 
     /** Retries only the parts that are not done. Corrected parts are never sent again. */
@@ -1091,8 +1141,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("Add an AI key in AI settings first.")
             return
         }
-        aiGeneration += 1
-        val generation = aiGeneration
+        EditorSession.aiGeneration += 1
+        val generation = EditorSession.aiGeneration
         val assistantId = session.messageId.takeIf { id -> id != 0L && state.aiMessages.any { it.id == id } }
             ?: nextChatId()
         val updatedSession = session.copy(
@@ -1137,6 +1187,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             current.copy(
                 aiChatOpen = true,
+                photoPickerOpen = false,
+                aiDonePrompt = false,
                 aiRunning = true,
                 aiSession = updatedSession,
                 aiMessages = messages,
@@ -1146,16 +1198,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         scheduleDraftSave(immediate = true)
-        aiJob = viewModelScope.launch {
+        AiRunService.start(app, "AI fix is running", "Retrying $partWord · finished parts are already saved.")
+        EditorSession.aiJob = EditorSession.scope.launch {
             try {
                 val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
                     ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
                 runAiSession(generation, assistantId, key)
             } catch (ce: CancellationException) {
-                if (generation == aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
+                if (generation == EditorSession.aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
                 throw ce
             } catch (e: Exception) {
-                if (generation == aiGeneration) {
+                if (generation == EditorSession.aiGeneration) {
                     finishAiWithError(assistantId, e.message?.takeIf { it.isNotBlank() } ?: "The AI request failed. Try again.")
                 }
             }
@@ -1165,23 +1218,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun runAiSession(generation: Long, assistantId: Long, key: String) {
         while (true) {
             currentCoroutineContext().ensureActive()
-            if (generation != aiGeneration) return
+            if (generation != EditorSession.aiGeneration) return
             val state = _uiState.value
             val session = state.aiSession ?: return
             val index = session.chunks.indexOfFirst { it.status == ChunkStatus.PENDING }
             if (index < 0) break
             val chunk = session.chunks[index]
             val partLabel = "Part ${index + 1} of ${session.chunks.size}"
+            AiRunService.update(
+                app,
+                "AI fix is running",
+                "$partLabel · corrected text streams into the editor and is saved.",
+            )
 
             // Start this part from its uncorrected text, so no half reply from an older try stays mixed in.
             val docBefore = _uiState.value.editorText
             val resetDoc = DocumentTextCodec.replaceSections(docBefore, chunk.startSection, chunk.endSection, chunk.originalText)
             if (resetDoc != null && resetDoc != docBefore) {
-                _uiState.update { if (generation == aiGeneration) it.copy(editorText = resetDoc) else it }
+                _uiState.update { if (generation == EditorSession.aiGeneration) it.copy(editorText = resetDoc) else it }
                 scheduleDraftSave()
             }
             _uiState.update { current ->
-                if (generation != aiGeneration) {
+                if (generation != EditorSession.aiGeneration) {
                     current
                 } else {
                     current.copy(
@@ -1228,7 +1286,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (replaced == null) {
                     // Never keep a bad reply. Put the original text back for this part.
                     val reverted = DocumentTextCodec.replaceSections(currentDoc, chunk.startSection, chunk.endSection, chunk.originalText) ?: currentDoc
-                    _uiState.update { if (generation == aiGeneration) it.copy(editorText = reverted) else it }
+                    _uiState.update { if (generation == EditorSession.aiGeneration) it.copy(editorText = reverted) else it }
                     val reason = if (!DocumentTextCodec.keepsPageMarkers(chunk.originalText, fixed)) {
                         "The AI reply changed or removed page breaks, so that part was not applied."
                     } else {
@@ -1238,9 +1296,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     throw AiException("$reason Try again, or pick a model with a larger output limit.")
                 }
 
-                val doneChunk = chunk.copy(status = ChunkStatus.DONE, text = fixed, error = null)
+                // The fixed text is already in the editor and the saved draft. Drop the
+                // duplicate copies so a long document does not sit in memory three times.
+                val doneChunk = chunk.copy(status = ChunkStatus.DONE, originalText = "", text = "", error = null)
                 _uiState.update { current ->
-                    if (generation != aiGeneration) {
+                    if (generation != EditorSession.aiGeneration) {
                         current
                     } else {
                         val updatedSession = current.aiSession?.let { active ->
@@ -1287,7 +1347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun revertChunkRegion(generation: Long, chunk: AiChunk) {
         val currentDoc = _uiState.value.editorText
         val reverted = DocumentTextCodec.replaceSections(currentDoc, chunk.startSection, chunk.endSection, chunk.originalText) ?: currentDoc
-        _uiState.update { if (generation == aiGeneration) it.copy(editorText = reverted) else it }
+        _uiState.update { if (generation == EditorSession.aiGeneration) it.copy(editorText = reverted) else it }
     }
 
     /** Writes the partial streamed reply of [chunk] into the editor and the chat bubble. */
@@ -1299,7 +1359,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         chunkIndex: Int,
         totalChunks: Int,
     ) {
-        if (generation != aiGeneration) return
+        if (generation != EditorSession.aiGeneration) return
         val current = _uiState.value
         if (!current.aiRunning) return
         val newDoc = DocumentTextCodec.streamPartialSections(
@@ -1311,7 +1371,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val done = current.aiSession?.completedCount ?: 0
         val partChars = update.content.length
         _uiState.update { state ->
-            if (generation != aiGeneration || !state.aiRunning) {
+            if (generation != EditorSession.aiGeneration || !state.aiRunning) {
                 state
             } else {
                 state.copy(
@@ -1363,7 +1423,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             originalText = secondText,
         )
         _uiState.update { current ->
-            if (generation != aiGeneration) {
+            if (generation != EditorSession.aiGeneration) {
                 current
             } else {
                 val active = current.aiSession ?: return@update current
@@ -1391,7 +1451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private suspend fun finishAiSuccess(generation: Long, assistantId: Long) {
-        if (generation != aiGeneration) return
+        if (generation != EditorSession.aiGeneration) return
         val current = _uiState.value
         val session = current.aiSession ?: return
         val total = session.chunks.size
@@ -1399,11 +1459,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val synced = withContext(Dispatchers.Default) {
             DocumentTextCodec.applyToPages(current.pages, current.editorText)
         }
-        if (generation != aiGeneration) return
+        if (generation != EditorSession.aiGeneration) return
+        AiRunService.stop(app)
         lastTypingKey = null
         lastTypingAt = 0L
         _uiState.update { state ->
-            if (generation != aiGeneration) {
+            if (generation != EditorSession.aiGeneration) {
                 state
             } else {
                 state.copy(
@@ -1412,7 +1473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     aiRunning = false,
                     aiStatus = null,
                     aiChatOpen = false,
-                    boxPreviewOpen = true,
+                    aiDonePrompt = true,
                     canUndo = undoStack.isNotEmpty(),
                     canRedo = false,
                     aiMessages = state.aiMessages.map { message ->
@@ -1420,12 +1481,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             message
                         } else {
                             message.copy(
-                                text = "The corrected text is in the editor and saved. The preview is open so you can check the text boxes.",
+                                text = "The corrected text is in the editor and saved.",
                                 isStreaming = false,
                                 isError = false,
                                 error = null,
                                 canRetry = false,
-                                progressLabel = "Done · $total of $total parts corrected · preview opened",
+                                progressLabel = "Done · $total of $total parts corrected",
                                 completedChunks = total,
                                 totalChunks = total,
                             )
@@ -1468,6 +1529,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun pauseAi(assistantId: Long, reason: String) {
+        AiRunService.stop(app)
         val state = _uiState.value
         val session = state.aiSession
         val done = session?.completedCount ?: 0
@@ -1503,7 +1565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Re-syncs the page boxes and saves the draft after an AI run stops or fails. */
     private fun syncPagesAfterAi() {
-        viewModelScope.launch {
+        EditorSession.scope.launch {
             val latest = _uiState.value
             val synced = withContext(Dispatchers.Default) {
                 DocumentTextCodec.applyToPages(latest.pages, latest.editorText)
@@ -1516,6 +1578,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun finishAiWithError(assistantId: Long, error: String) {
+        AiRunService.stop(app)
         val state = _uiState.value
         val session = state.aiSession
         val done = session?.completedCount ?: 0
@@ -1549,6 +1612,466 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         syncPagesAfterAi()
     }
 
+    // ---------------------------------------------------------------------
+    // Photo and diagram descriptions (separate vision model)
+    // ---------------------------------------------------------------------
+
+    fun openPhotoPicker() {
+        val state = _uiState.value
+        if (!state.hasDocument || state.importing || state.aiRunning) return
+        _uiState.update { it.copy(photoPickerOpen = true) }
+    }
+
+    fun closePhotoPicker() {
+        _uiState.update { it.copy(photoPickerOpen = false) }
+    }
+
+    /** Sends the chosen page images to the vision model. Each finished description is saved at once. */
+    fun startPhotoDescriptions(pageIndices: List<Int>, instruction: String) {
+        val state = _uiState.value
+        if (state.importing || state.aiRunning) return
+        val pages = state.pages
+        if (pages.isEmpty()) {
+            postMessage("Upload a PDF first.")
+            return
+        }
+        val chosen = pageIndices.distinct().sorted().mapNotNull { index -> pages.firstOrNull { it.index == index } }
+        if (chosen.isEmpty()) {
+            postMessage("Pick at least one page to describe.")
+            return
+        }
+        if (!state.aiSettings.hasKey) {
+            postMessage("Add an AI key in AI settings first.")
+            return
+        }
+        val sections = DocumentTextCodec.parsePageSections(state.editorText)
+        if (sections.isEmpty()) {
+            postMessage("There is no text to place descriptions into.")
+            return
+        }
+        val items = ArrayList<PhotoChunk>(chosen.size)
+        for ((position, page) in chosen.withIndex()) {
+            val pagePosition = pages.indexOfFirst { it.index == page.index }
+            val sectionIndex = if (sections.size == pages.size) {
+                pagePosition
+            } else {
+                val marker = DocumentTextCodec.marker(page.index)
+                sections.indexOfFirst { it.marker?.trim()?.equals(marker, ignoreCase = true) == true }
+            }
+            if (sectionIndex !in sections.indices) {
+                postMessage("Page ${page.index} could not be matched to the editor text. Keep the page marker lines and try again.")
+                return
+            }
+            items += PhotoChunk(id = position, pageIndex = page.index, sectionIndex = sectionIndex)
+        }
+        val cleanInstruction = instruction.trim().ifEmpty { PhotoDescriptions.DEFAULT_PROMPT }
+        val visionModel = state.aiSettings.effectiveVisionModel
+        EditorSession.photoJob?.cancel()
+        EditorSession.aiGeneration += 1
+        val generation = EditorSession.aiGeneration
+        val userId = nextChatId()
+        val assistantId = nextChatId()
+        val session = PhotoSession(
+            id = UUID.randomUUID().toString(),
+            instruction = cleanInstruction,
+            items = items,
+            status = SessionStatus.RUNNING,
+            model = visionModel,
+            messageId = assistantId,
+        )
+        val pageWord = if (items.size == 1) "1 page" else "${items.size} pages"
+        pushUndo(null)
+        _uiState.update {
+            it.copy(
+                photoPickerOpen = false,
+                aiChatOpen = true,
+                aiDonePrompt = false,
+                aiRunning = true,
+                photoSession = session,
+                aiStatus = "Describing photo page 1 of ${items.size} with $visionModel",
+                aiMessages = it.aiMessages +
+                    AiChatMessage(
+                        id = userId,
+                        role = ChatRole.USER,
+                        text = "Describe photos on ${pageLabel(items.map { item -> item.pageIndex })}",
+                    ) +
+                    AiChatMessage(
+                        id = assistantId,
+                        role = ChatRole.ASSISTANT,
+                        text = "Using $visionModel to describe $pageWord. Each description is added to its page as searchable text and saved when it is done.",
+                        isStreaming = true,
+                        progressLabel = "Starting photo 1 of ${items.size}…",
+                        completedChunks = 0,
+                        totalChunks = items.size,
+                    ),
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = false,
+            )
+        }
+        scheduleDraftSave(immediate = true)
+        AiRunService.start(
+            app,
+            "Describing photos with AI",
+            "$pageWord · $visionModel · finished pages are saved as they arrive.",
+        )
+        launchPhotoJob(generation, assistantId)
+    }
+
+    /** Retries only the pages that are not described yet. Finished pages are never sent again. */
+    fun retryPhotoSession() {
+        val state = _uiState.value
+        if (state.aiRunning || state.importing) return
+        val session = state.photoSession ?: return
+        val pending = session.pendingCount
+        if (pending == 0) {
+            postMessage("All photo pages are already described.")
+            return
+        }
+        if (!state.aiSettings.hasKey) {
+            postMessage("Add an AI key in AI settings first.")
+            return
+        }
+        EditorSession.photoJob?.cancel()
+        EditorSession.aiGeneration += 1
+        val generation = EditorSession.aiGeneration
+        val assistantId = session.messageId.takeIf { id -> id != 0L && state.aiMessages.any { it.id == id } }
+            ?: nextChatId()
+        val visionModel = state.aiSettings.effectiveVisionModel
+        val updatedSession = session.copy(
+            status = SessionStatus.RUNNING,
+            error = null,
+            messageId = assistantId,
+            model = visionModel,
+        )
+        if (updatedSession != state.photoSession) {
+            _uiState.update { it.copy(photoSession = updatedSession) }
+        }
+        val pageWord = if (pending == 1) "1 remaining page" else "$pending remaining pages"
+        pushUndo(null)
+        _uiState.update { current ->
+            val messages = if (current.aiMessages.any { it.id == assistantId }) {
+                current.aiMessages.map { message ->
+                    if (message.id != assistantId) {
+                        message
+                    } else {
+                        message.copy(
+                            isStreaming = true,
+                            isError = false,
+                            error = null,
+                            canRetry = false,
+                            streamingText = "",
+                            thinking = "",
+                            text = "Retrying $pageWord with $visionModel. Finished descriptions are already saved.",
+                            progressLabel = "Retrying $pageWord…",
+                            completedChunks = updatedSession.completedCount,
+                            totalChunks = updatedSession.items.size,
+                        )
+                    }
+                }
+            } else {
+                current.aiMessages + AiChatMessage(
+                    id = assistantId,
+                    role = ChatRole.ASSISTANT,
+                    text = "Retrying $pageWord with $visionModel.",
+                    isStreaming = true,
+                    progressLabel = "Retrying $pageWord…",
+                    completedChunks = updatedSession.completedCount,
+                    totalChunks = updatedSession.items.size,
+                )
+            }
+            current.copy(
+                aiChatOpen = true,
+                photoPickerOpen = false,
+                aiDonePrompt = false,
+                aiRunning = true,
+                photoSession = updatedSession,
+                aiMessages = messages,
+                aiStatus = "Retrying $pageWord…",
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = false,
+            )
+        }
+        scheduleDraftSave(immediate = true)
+        AiRunService.start(
+            app,
+            "Describing photos with AI",
+            "$pageWord · $visionModel · finished pages are saved as they arrive.",
+        )
+        launchPhotoJob(generation, assistantId)
+    }
+
+    private fun launchPhotoJob(generation: Long, assistantId: Long) {
+        EditorSession.photoJob = EditorSession.scope.launch {
+            try {
+                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
+                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                runPhotoSession(generation, assistantId, key)
+            } catch (ce: CancellationException) {
+                if (generation == EditorSession.aiGeneration) {
+                    pausePhoto(assistantId, "stopped. Retry sends only the remaining pages.")
+                }
+                throw ce
+            } catch (e: Exception) {
+                if (generation == EditorSession.aiGeneration) {
+                    finishPhotoWithError(assistantId, e.message?.takeIf { it.isNotBlank() } ?: "The photo description failed. Try again.")
+                }
+            }
+        }
+    }
+
+    private suspend fun runPhotoSession(generation: Long, assistantId: Long, key: String) {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            if (generation != EditorSession.aiGeneration) return
+            val state = _uiState.value
+            val session = state.photoSession ?: return
+            val index = session.items.indexOfFirst { it.status == ChunkStatus.PENDING }
+            if (index < 0) break
+            val item = session.items[index]
+            val partLabel = "Photo ${index + 1} of ${session.items.size} · page ${item.pageIndex}"
+            val visionModel = session.model.ifBlank { state.aiSettings.effectiveVisionModel }
+            AiRunService.update(app, "Describing photos with AI", "$partLabel · $visionModel")
+            _uiState.update { current ->
+                if (generation != EditorSession.aiGeneration) {
+                    current
+                } else {
+                    current.copy(
+                        aiStatus = "Describing $partLabel",
+                        aiMessages = current.aiMessages.map { message ->
+                            if (message.id != assistantId) {
+                                message
+                            } else {
+                                message.copy(
+                                    isStreaming = true,
+                                    isError = false,
+                                    error = null,
+                                    canRetry = false,
+                                    streamingText = "",
+                                    thinking = "",
+                                    progressLabel = "$partLabel · waiting for the model",
+                                    completedChunks = session.completedCount,
+                                    totalChunks = session.items.size,
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+            val page = state.pages.firstOrNull { it.index == item.pageIndex }
+                ?: throw AiException("Page ${item.pageIndex} is no longer in the document.")
+            val jpeg = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
+                ?: throw AiException("Could not read the image for page ${item.pageIndex}.")
+            var lastThinking = ""
+            val reply = aiService.describeImage(
+                pageImageJpeg = jpeg,
+                instruction = session.instruction,
+                settings = state.aiSettings.copy(model = visionModel),
+                apiKey = key,
+                onStream = { update ->
+                    lastThinking = update.thinking
+                    applyPhotoStreamUpdate(generation, assistantId, index, session.items.size, update)
+                },
+            )
+            val description = AiRuleParser.parseDescription(reply)
+            val currentDoc = _uiState.value.editorText
+            val newDoc = DocumentTextCodec.appendToSection(currentDoc, item.sectionIndex, description.split("\n"))
+                ?: throw AiException(
+                    "Page ${item.pageIndex} could not be updated. Keep the page marker lines and try again.",
+                )
+            if (generation != EditorSession.aiGeneration) return
+            val pagesBefore = _uiState.value.pages
+            val synced = withContext(Dispatchers.Default) {
+                DocumentTextCodec.applyToPages(pagesBefore, newDoc)
+            }
+            val doneItem = item.copy(status = ChunkStatus.DONE, description = "", error = null)
+            _uiState.update { current ->
+                if (generation != EditorSession.aiGeneration) {
+                    current
+                } else {
+                    val updatedSession = current.photoSession?.let { active ->
+                        active.copy(items = active.items.map { if (it.id == doneItem.id) doneItem else it })
+                    }
+                    val done = updatedSession?.completedCount ?: 0
+                    val total = updatedSession?.items?.size ?: session.items.size
+                    current.copy(
+                        editorText = if (current.editorText == currentDoc) newDoc else current.editorText,
+                        pages = if (current.editorText == currentDoc) synced else current.pages,
+                        photoSession = updatedSession,
+                        aiMessages = current.aiMessages.map { message ->
+                            if (message.id != assistantId) {
+                                message
+                            } else {
+                                message.copy(
+                                    streamingText = previewTail(description),
+                                    thinking = lastThinking.takeLast(MAX_THINKING_CHARS),
+                                    isStreaming = true,
+                                    progressLabel = "$partLabel done · $done of $total photo pages described",
+                                    completedChunks = done,
+                                    totalChunks = total,
+                                )
+                            }
+                        },
+                    )
+                }
+            }
+            scheduleDraftSave()
+        }
+        finishPhotoSuccess(generation, assistantId)
+    }
+
+    private fun applyPhotoStreamUpdate(
+        generation: Long,
+        assistantId: Long,
+        index: Int,
+        total: Int,
+        update: AiStreamUpdate,
+    ) {
+        if (generation != EditorSession.aiGeneration) return
+        val current = _uiState.value
+        if (!current.aiRunning) return
+        val done = current.photoSession?.completedCount ?: 0
+        val chars = update.content.length
+        _uiState.update { state ->
+            if (generation != EditorSession.aiGeneration || !state.aiRunning) {
+                state
+            } else {
+                state.copy(
+                    aiMessages = state.aiMessages.map { message ->
+                        if (message.id != assistantId) {
+                            message
+                        } else {
+                            message.copy(
+                                streamingText = previewTail(update.content),
+                                thinking = update.thinking.takeLast(MAX_THINKING_CHARS),
+                                isStreaming = true,
+                                progressLabel = "Photo ${index + 1} of $total · ${formatCount(chars)} characters received",
+                                completedChunks = done,
+                                totalChunks = total,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+    }
+
+    private suspend fun finishPhotoSuccess(generation: Long, assistantId: Long) {
+        if (generation != EditorSession.aiGeneration) return
+        val current = _uiState.value
+        val session = current.photoSession ?: return
+        val total = session.items.size
+        val completed = session.copy(status = SessionStatus.COMPLETED, error = null)
+        val synced = withContext(Dispatchers.Default) {
+            DocumentTextCodec.applyToPages(current.pages, current.editorText)
+        }
+        if (generation != EditorSession.aiGeneration) return
+        AiRunService.stop(app)
+        lastTypingKey = null
+        lastTypingAt = 0L
+        _uiState.update { state ->
+            if (generation != EditorSession.aiGeneration) {
+                state
+            } else {
+                state.copy(
+                    pages = synced,
+                    photoSession = completed,
+                    aiRunning = false,
+                    aiStatus = null,
+                    aiChatOpen = false,
+                    aiDonePrompt = true,
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = false,
+                    aiMessages = state.aiMessages.map { message ->
+                        if (message.id != assistantId) {
+                            message
+                        } else {
+                            message.copy(
+                                text = "Photo descriptions are in the editor and saved.",
+                                isStreaming = false,
+                                isError = false,
+                                error = null,
+                                canRetry = false,
+                                progressLabel = "Done · $total of $total photo pages described",
+                                completedChunks = total,
+                                totalChunks = total,
+                            )
+                        }
+                    },
+                )
+            }
+        }
+        scheduleDraftSave(immediate = true)
+    }
+
+    private fun pausePhoto(assistantId: Long, reason: String) {
+        AiRunService.stop(app)
+        val state = _uiState.value
+        val session = state.photoSession
+        val done = session?.completedCount ?: 0
+        val total = session?.items?.size ?: 0
+        val pending = total - done
+        val updatedSession = session?.copy(status = SessionStatus.PAUSED, error = null)
+        _uiState.update { current ->
+            current.copy(
+                aiRunning = false,
+                aiStatus = null,
+                photoSession = updatedSession,
+                aiMessages = current.aiMessages.map { message ->
+                    if (message.id != assistantId) {
+                        message
+                    } else {
+                        message.copy(
+                            isStreaming = false,
+                            isError = false,
+                            error = null,
+                            canRetry = pending > 0,
+                            progressLabel = "$done of $total photo pages described · $pending left · $reason",
+                            completedChunks = done,
+                            totalChunks = total,
+                        )
+                    }
+                },
+            )
+        }
+        syncPagesAfterAi()
+    }
+
+    private fun finishPhotoWithError(assistantId: Long, error: String) {
+        AiRunService.stop(app)
+        val state = _uiState.value
+        val session = state.photoSession
+        val done = session?.completedCount ?: 0
+        val total = session?.items?.size ?: 0
+        val pending = total - done
+        val updatedSession = session?.copy(status = SessionStatus.FAILED, error = error)
+        _uiState.update { current ->
+            current.copy(
+                aiRunning = false,
+                aiStatus = null,
+                photoSession = updatedSession,
+                aiMessages = current.aiMessages.map { message ->
+                    if (message.id != assistantId) {
+                        message
+                    } else {
+                        message.copy(
+                            isStreaming = false,
+                            isError = true,
+                            error = error,
+                            canRetry = pending > 0,
+                            progressLabel = if (pending > 0) "$done of $total photo pages described · $pending left" else null,
+                            completedChunks = done,
+                            totalChunks = total,
+                        )
+                    }
+                },
+            )
+        }
+        syncPagesAfterAi()
+    }
+
+    private fun pageLabel(indices: List<Int>): String =
+        if (indices.size == 1) "page ${indices[0]}" else "pages ${indices.joinToString(", ")}"
+
     private fun previewTail(text: String): String =
         if (text.length <= MAX_STREAM_PREVIEW_CHARS) text else "…" + text.takeLast(MAX_STREAM_PREVIEW_CHARS)
 
@@ -1566,9 +2089,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // AI settings (BYOK)
     // ---------------------------------------------------------------------
 
-    fun saveAiSettings(endpoint: String, model: String, apiKey: String?, removeKey: Boolean) {
+    fun saveAiSettings(
+        endpoint: String,
+        model: String,
+        visionModel: String,
+        apiKey: String?,
+        removeKey: Boolean,
+    ) {
         val cleanEndpoint = endpoint.trim()
         val cleanModel = model.trim()
+        val cleanVisionModel = visionModel.trim()
         val url = runCatching { URL(cleanEndpoint) }.getOrNull()
         if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
             postMessage("Enter a valid https:// AI endpoint.")
@@ -1579,7 +2109,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val newKey = apiKey?.trim().orEmpty()
-        viewModelScope.launch {
+        EditorSession.scope.launch {
             val result = withContext(ioDispatcher) {
                 runCatching {
                     if (removeKey) {
@@ -1590,10 +2120,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     appPrefs.edit()
                         .putString(KEY_ENDPOINT, cleanEndpoint)
                         .putString(KEY_MODEL, cleanModel)
+                        .putString(KEY_VISION_MODEL, cleanVisionModel)
                         .apply()
                     AiSettings(
                         endpoint = cleanEndpoint,
                         model = cleanModel,
+                        visionModel = cleanVisionModel,
                         hasKey = secureKeyStore.hasApiKey(),
                     )
                 }
@@ -1632,8 +2164,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(aiModelsError = "Enter a valid https:// endpoint URL first.") }
             return
         }
-        modelsJob?.cancel()
-        modelsJob = viewModelScope.launch {
+        EditorSession.modelsJob?.cancel()
+        EditorSession.modelsJob = EditorSession.scope.launch {
             _uiState.update { it.copy(aiModelsLoading = true, aiModelsError = null) }
             try {
                 val key = withContext(ioDispatcher) {
@@ -1681,7 +2213,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (_uiState.value.aiTesting) return
-        viewModelScope.launch {
+        EditorSession.scope.launch {
             _uiState.update { it.copy(aiTesting = true, aiTestStatus = null) }
             try {
                 val key = withContext(ioDispatcher) {
@@ -1717,13 +2249,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------
 
     private fun nextMessageId(): Long {
-        messageCounter += 1
-        return messageCounter
+        EditorSession.messageCounter += 1
+        return EditorSession.messageCounter
     }
 
     private fun nextChatId(): Long {
-        chatMessageCounter += 1
-        return chatMessageCounter
+        EditorSession.chatMessageCounter += 1
+        return EditorSession.chatMessageCounter
     }
 
     private fun postMessage(text: String) {
@@ -1745,14 +2277,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        processingJob?.cancel()
-        exportJob?.cancel()
-        aiJob?.cancel()
-        modelsJob?.cancel()
-        saveJob?.cancel()
-        syncJob?.cancel()
-        spellJob?.cancel()
-        runCatching { ocrEngine.close() }
+        // Work runs in the process-wide EditorSession, so leaving the screen does
+        // not cancel an import, an export, or an AI reply. Jobs are cancelled by
+        // Stop, a new import, or Start over.
         super.onCleared()
     }
 
@@ -1761,8 +2288,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val SETTINGS_PREFS = "pdfixer_settings"
         private const val KEY_ENDPOINT = "ai_endpoint"
         private const val KEY_MODEL = "ai_model"
+        private const val KEY_VISION_MODEL = "ai_vision_model"
         private const val KEY_THEME = "theme_mode"
         private const val MAX_HISTORY = 25
+        private const val MAX_HISTORY_CHARS = 4_000_000L
         private const val TYPING_COALESCE_MS = 1500L
         private const val DRAFT_SAVE_INTERVAL_MS = 1200L
         private const val MAX_AI_SPLIT_DEPTH = 3
