@@ -220,6 +220,8 @@ class MlKitOcrEngine : OcrEngine {
     private companion object {
         const val OCR_TIMEOUT_SECONDS = 90L
         const val UPSCALE_FACTOR = 1.5f
-        const val MAX_UPSCALE_SOURCE_PIXELS = 14_000_000L
+        // Only upscale small, low-DPI pages. A 300 DPI page would become an
+        // ~80 MB bitmap, which risks an out-of-memory crash on low-RAM phones.
+        const val MAX_UPSCALE_SOURCE_PIXELS = 5_000_000L
     }
 }

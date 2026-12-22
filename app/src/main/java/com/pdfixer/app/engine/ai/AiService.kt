@@ -1,6 +1,5 @@
 package com.pdfixer.app.engine.ai
 
-import android.util.Base64
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
@@ -15,13 +14,16 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.TlsVersion
+import okio.BufferedSink
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -309,7 +311,7 @@ class OpenAiCompatibleAiService(
             rawModel
         }
 
-        val payload = buildChatPayload(model, systemPrompt, userText, images)
+        val payload = buildChatPayload(model, systemPrompt, userText, images.size)
         applyProviderOptions(payload, url.host, model)
         var fallbackUsed = false
         var fieldRetries = 0
@@ -317,13 +319,21 @@ class OpenAiCompatibleAiService(
         var networkTries = 0
 
         while (true) {
+            val json = payload.toString()
+            // Image requests write the base64 straight to the socket, so a big
+            // page image is never copied into one huge JSON string in memory.
+            val body = if (images.isEmpty()) {
+                json.toRequestBody(JSON_MEDIA_TYPE)
+            } else {
+                JsonWithImagesRequestBody(json, images, JSON_MEDIA_TYPE)
+            }
             val request = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $key")
                 .header("Content-Type", "application/json")
                 .header("Accept", "text/event-stream, application/json")
                 .header("User-Agent", USER_AGENT)
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .post(body)
                 .build()
             val baseClient = if (fallbackUsed) fallbackClient else client
             val httpClient = if (quick) quickClient(baseClient) else baseClient
@@ -332,6 +342,8 @@ class OpenAiCompatibleAiService(
                 return finalizeReply(result)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: OutOfMemoryError) {
+                throw AiException("The phone ran low on memory while sending this request. Close other apps and try again.")
             } catch (e: HttpFailure) {
                 if (e.code == 400 && fieldRetries < 2) {
                     // Some providers reject optional fields. Drop the field and
@@ -409,11 +421,11 @@ class OpenAiCompatibleAiService(
         model: String,
         systemPrompt: String,
         userText: String,
-        images: List<ByteArray>,
+        imageCount: Int,
     ): JsonObject {
         val userMessage = JsonObject().apply {
             addProperty("role", "user")
-            if (images.isEmpty()) {
+            if (imageCount == 0) {
                 addProperty("content", userText)
             } else {
                 add(
@@ -425,17 +437,14 @@ class OpenAiCompatibleAiService(
                                 addProperty("text", userText)
                             },
                         )
-                        for (jpeg in images) {
+                        for (index in 0 until imageCount) {
                             add(
                                 JsonObject().apply {
                                     addProperty("type", "image_url")
                                     add(
                                         "image_url",
                                         JsonObject().apply {
-                                            addProperty(
-                                                "url",
-                                                "data:image/jpeg;base64," + Base64.encodeToString(jpeg, Base64.NO_WRAP),
-                                            )
+                                            addProperty("url", pdfixerImageToken(index))
                                         },
                                     )
                                 },
@@ -604,6 +613,12 @@ class OpenAiCompatibleAiService(
                         }
                         continuation.resumeWithException(
                             NetworkFailure(message, retryable = !cancelled && shouldRetry(e)),
+                        )
+                    }
+                } catch (e: OutOfMemoryError) {
+                    if (continuation.isActive) {
+                        continuation.resumeWithException(
+                            AiException("The phone ran low on memory while receiving the AI reply. Close other apps and try again."),
                         )
                     }
                 } catch (e: Exception) {
@@ -1075,4 +1090,114 @@ class OpenAiCompatibleAiService(
         val userMessage: String,
         val retryable: Boolean = true,
     ) : Exception(userMessage)
+}
+
+/** Placeholder written in the JSON template and replaced with the image URL while sending. */
+internal fun pdfixerImageToken(index: Int): String = "__PDFIXER_IMAGE_${index}__"
+
+/**
+ * Streams a chat JSON request that contains page images.
+ *
+ * [template] is the normal request JSON where each image URL is a
+ * [pdfixerImageToken] placeholder. While writing, each placeholder becomes
+ * `"data:image/jpeg;base64,..."` and the JPEG bytes are base64-encoded
+ * straight into the socket buffer. No base64 String, no second JSON String and
+ * no full UTF-8 copy of the request are held in memory.
+ */
+internal class JsonWithImagesRequestBody(
+    private val template: String,
+    private val images: List<ByteArray>,
+    private val mediaType: MediaType,
+) : RequestBody() {
+    override fun contentType(): MediaType = mediaType
+
+    override fun contentLength(): Long {
+        var length = template.toByteArray(Charsets.UTF_8).size.toLong()
+        for (index in images.indices) {
+            val token = "\"" + pdfixerImageToken(index) + "\""
+            if (!template.contains(token)) continue
+            length -= token.toByteArray(Charsets.UTF_8).size.toLong()
+            length += 2 + IMAGE_URL_PREFIX.length + base64Length(images[index].size)
+        }
+        return length
+    }
+
+    override fun writeTo(sink: BufferedSink) {
+        val bytes = template.toByteArray(Charsets.UTF_8)
+        var cursor = 0
+        for (index in images.indices) {
+            val tokenBytes = ("\"" + pdfixerImageToken(index) + "\"").toByteArray(Charsets.UTF_8)
+            val at = indexOf(bytes, tokenBytes, cursor)
+            if (at < 0) continue
+            sink.write(bytes, cursor, at - cursor)
+            sink.writeByte('"'.code)
+            sink.writeUtf8(IMAGE_URL_PREFIX)
+            writeBase64(sink, images[index])
+            sink.writeByte('"'.code)
+            cursor = at + tokenBytes.size
+        }
+        sink.write(bytes, cursor, bytes.size - cursor)
+    }
+
+    private fun base64Length(size: Int): Long = 4L * ((size + 2L) / 3L)
+
+    private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int): Int {
+        if (needle.isEmpty()) return from
+        val last = haystack.size - needle.size
+        var i = from
+        while (i <= last) {
+            var matched = true
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) {
+                    matched = false
+                    break
+                }
+            }
+            if (matched) return i
+            i += 1
+        }
+        return -1
+    }
+
+    private fun writeBase64(sink: BufferedSink, data: ByteArray) {
+        val out = ByteArray(4096)
+        var outPos = 0
+        var i = 0
+        fun flushOut() {
+            if (outPos > 0) {
+                sink.write(out, 0, outPos)
+                outPos = 0
+            }
+        }
+        while (i + 3 <= data.size) {
+            if (outPos + 4 > out.size) flushOut()
+            val n = ((data[i].toInt() and 0xFF) shl 16) or
+                ((data[i + 1].toInt() and 0xFF) shl 8) or
+                (data[i + 2].toInt() and 0xFF)
+            out[outPos++] = BASE64_ALPHABET[(n ushr 18) and 63].code.toByte()
+            out[outPos++] = BASE64_ALPHABET[(n ushr 12) and 63].code.toByte()
+            out[outPos++] = BASE64_ALPHABET[(n ushr 6) and 63].code.toByte()
+            out[outPos++] = BASE64_ALPHABET[n and 63].code.toByte()
+            i += 3
+        }
+        val left = data.size - i
+        if (left > 0) {
+            if (outPos + 4 > out.size) flushOut()
+            val n = if (left == 2) {
+                ((data[i].toInt() and 0xFF) shl 16) or ((data[i + 1].toInt() and 0xFF) shl 8)
+            } else {
+                (data[i].toInt() and 0xFF) shl 16
+            }
+            out[outPos++] = BASE64_ALPHABET[(n ushr 18) and 63].code.toByte()
+            out[outPos++] = BASE64_ALPHABET[(n ushr 12) and 63].code.toByte()
+            out[outPos++] = if (left == 2) BASE64_ALPHABET[(n ushr 6) and 63].code.toByte() else '='.code.toByte()
+            out[outPos++] = '='.code.toByte()
+        }
+        flushOut()
+    }
+
+    private companion object {
+        const val IMAGE_URL_PREFIX = "data:image/jpeg;base64,"
+        const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    }
 }

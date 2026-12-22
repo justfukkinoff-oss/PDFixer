@@ -331,8 +331,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var totalLines = 0
                     for ((position, raster) in rasters.withIndex()) {
                         currentCoroutineContext().ensureActive()
-                        val bitmap = BitmapFactory.decodeFile(raster.imagePath)
-                            ?: throw IOException("Could not reopen page ${raster.index} for text recognition.")
+                        val bitmap = try {
+                            BitmapFactory.decodeFile(raster.imagePath)
+                        } catch (e: OutOfMemoryError) {
+                            null
+                        } ?: throw IOException(
+                            "Page ${raster.index} was too large to read on this phone. Close other apps, or pick a lower OCR quality (DPI) and import again.",
+                        )
                         val ocr = try {
                             ocrEngine.recognize(bitmap, raster.index)
                         } finally {
@@ -364,8 +369,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ),
                         )
                     }
-                    // OCR is finished. Release the recognizer's native memory until the next import.
+                    // OCR is finished. Release the recognizer and large page bitmaps
+                    // before the editor starts using memory again.
                     runCatching { ocrEngine.close() }
+                    runCatching { Runtime.getRuntime().gc() }
                     val draft = ProjectDraft(
                         documentName = documentName,
                         dpi = dpi,
@@ -429,6 +436,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         canUndo = false,
                         canRedo = false,
                         message = e.message?.takeIf { it.isNotBlank() } ?: "Something went wrong while reading this PDF.",
+                        messageId = nextMessageId(),
+                    )
+                }
+            } catch (e: OutOfMemoryError) {
+                runCatching { ocrEngine.close() }
+                withContext(NonCancellable + ioDispatcher) { runCatching { draftStore.deleteDraft() } }
+                EditorSession.processingJob = null
+                _uiState.update {
+                    it.copy(
+                        importing = false,
+                        pages = emptyList(),
+                        documentName = "",
+                        editorText = "",
+                        processing = null,
+                        canUndo = false,
+                        canRedo = false,
+                        message = "The phone ran out of memory while reading this PDF. Close other apps, or pick a lower OCR quality (DPI), then try again.",
                         messageId = nextMessageId(),
                     )
                 }
@@ -1116,6 +1140,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 if (generation == EditorSession.aiGeneration) {
                     finishAiWithError(assistantId, e.message?.takeIf { it.isNotBlank() } ?: "The AI request failed. Try again.")
+                }
+            } catch (e: OutOfMemoryError) {
+                if (generation == EditorSession.aiGeneration) {
+                    finishAiWithError(assistantId, "The phone ran low on memory during the AI fix. Finished parts are saved. Close other apps and retry the remaining parts.")
                 }
             }
         }
@@ -1815,6 +1843,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (generation == EditorSession.aiGeneration) {
                     finishPhotoWithError(assistantId, e.message?.takeIf { it.isNotBlank() } ?: "The photo description failed. Try again.")
                 }
+            } catch (e: OutOfMemoryError) {
+                if (generation == EditorSession.aiGeneration) {
+                    finishPhotoWithError(assistantId, "The phone ran low on memory while preparing the page image. Finished pages are saved. Close other apps and retry the remaining pages.")
+                }
             }
         }
     }
@@ -1860,7 +1892,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val page = state.pages.firstOrNull { it.index == item.pageIndex }
                 ?: throw AiException("Page ${item.pageIndex} is no longer in the document.")
             val jpeg = withContext(ioDispatcher) { AiImageEncoder.encodeForAi(page.imagePath) }
-                ?: throw AiException("Could not read the image for page ${item.pageIndex}.")
+                ?: throw AiException(
+                    "Could not read the image for page ${item.pageIndex}. Close other apps to free memory, then retry.",
+                )
             var lastThinking = ""
             val reply = aiService.describeImage(
                 pageImageJpeg = jpeg,

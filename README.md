@@ -49,7 +49,9 @@ Drafts are saved automatically while you type, while the AI streams, and when bo
 
 ## Memory and speed
 
-- OCR runs one page at a time, recycles each bitmap, and closes the ML Kit recognizer after the import so the editor does not keep the OCR model in memory.
+- OCR runs one page at a time, recycles each bitmap, and closes the ML Kit recognizer after the import so the editor does not keep the OCR model in memory. The contrast and upscale retries only run on small, low-DPI pages, so a 300 DPI page never becomes an ~80 MB bitmap.
+- A memory cleanup runs after OCR, and import, AI fix, and photo description jobs catch out-of-memory errors and show a message instead of closing the app.
+- Photo descriptions send a 1600 px RGB_565 JPEG. The page is sampled straight to that size, the full-resolution bitmap is never decoded for AI, and the base64 data is streamed into the request body instead of being copied into one large JSON string.
 - The preview decodes one sampled RGB_565 page image at a time (about half the memory of ARGB_8888) and recycles it when the preview closes or the page changes.
 - Draft saves stream JSON directly to the file and load through a buffered reader, so a large document does not build one giant string in memory.
 - Finished AI parts drop their duplicate original and corrected text copies. Undo history is capped by total text size as well as step count.
@@ -109,6 +111,7 @@ The JVM tests cover:
 - **Find & replace** — `FindReplaceEngineTest`: plain, match case, whole word, regex, replace all, and replace first.
 - **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback.
 - **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and separate boxes.
+- **Image request streaming** — `JsonImageRequestBodyTest`: the image JSON body streams base64 with correct padding, matches its declared content length, and does not change the JSON for large images.
 - **AI model catalog** — `AiModelCatalogTest`: endpoint and model-list URLs, model list parsing, context and output estimates, chunk sizing, and provider error detection.
 - Plus `AiRuleParserTest`, `NaturalLanguageRulesTest`, `SedPackTest`, `SearchablePdfWriterTest`, `TextDiffTest`, and `OcrLineMergerTest`.
 

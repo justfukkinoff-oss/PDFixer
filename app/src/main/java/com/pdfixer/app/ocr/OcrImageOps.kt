@@ -84,5 +84,5 @@ object OcrImageOps {
     private const val SAMPLE_ROWS = 100
     private const val INK_LUMA = 190
     private const val BLANK_RATIO = 0.0025f
-    private const val MAX_OUTPUT_PIXELS = 30_000_000L
+    private const val MAX_OUTPUT_PIXELS = 12_000_000L
 }
