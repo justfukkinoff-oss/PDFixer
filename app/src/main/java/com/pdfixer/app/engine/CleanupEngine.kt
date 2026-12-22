@@ -178,6 +178,8 @@ object CleanupEngine {
                 line = line.copy(
                     text = base + nextTrimmed,
                     box = line.box.union(source[i + 1].box),
+                    // Joined lines cover two rows, so old word boxes no longer fit.
+                    words = emptyList(),
                 )
                 merges += 1
                 i += 1

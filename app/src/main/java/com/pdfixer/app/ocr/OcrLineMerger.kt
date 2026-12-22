@@ -77,6 +77,7 @@ object OcrLineMerger {
                     current = current.copy(
                         text = (current.text.trimEnd() + " " + next.text.trimStart()).trim(),
                         box = current.box.union(next.box),
+                        words = current.words.orEmpty() + next.words.orEmpty(),
                     )
                 } else {
                     merged += current
@@ -93,6 +94,11 @@ object OcrLineMerger {
 
     private fun relabel(lines: List<OcrLine>, pageIndex: Int): List<OcrLine> =
         lines.mapIndexed { index, line ->
-            OcrLine(id = "p$pageIndex-m$index", text = line.text, box = line.box)
+            OcrLine(
+                id = "p$pageIndex-m$index",
+                text = line.text,
+                box = line.box,
+                words = line.words.orEmpty(),
+            )
         }
 }

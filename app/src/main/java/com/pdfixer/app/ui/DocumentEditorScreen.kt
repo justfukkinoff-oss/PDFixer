@@ -1408,7 +1408,7 @@ internal fun ExportOptionsDialog(onDismiss: () -> Unit, onPick: (ExportFormat) -
             ExportChoice(
                 icon = Icons.Rounded.PictureAsPdf,
                 title = "Searchable PDF with corrected text",
-                description = "Page images plus the corrected text placed in the boxes you checked. Search, copy, highlight, and redact in any PDF viewer.",
+                description = "Compressed page images plus corrected text placed word by word in the boxes you checked. Search, copy, highlight, and redact in any PDF viewer.",
                 primary = true,
                 onClick = { onPick(ExportFormat.PDF) },
             )

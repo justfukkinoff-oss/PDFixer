@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.stream.JsonWriter
+import com.pdfixer.app.domain.model.OcrWord
 import com.pdfixer.app.domain.model.ProjectDraft
 import com.pdfixer.app.domain.model.RulesFile
 import com.pdfixer.app.domain.model.SavedRule
@@ -69,8 +70,21 @@ class DraftStore(context: Context) {
         if (draft.version != ProjectDraft.DRAFT_VERSION) return null
         if (draft.pages.isEmpty()) return null
         if (draft.pages.any { !File(it.imagePath).exists() }) return null
-        return draft
+        return draft.withSafeWords()
     }
+
+    /** Drafts saved before word boxes existed have no words field; treat it as empty. */
+    private fun ProjectDraft.withSafeWords(): ProjectDraft = copy(
+        pages = pages.map { page ->
+            page.copy(
+                lines = page.lines.map { line ->
+                    @Suppress("USELESS_CAST")
+                    val words = (line.words as List<OcrWord>?) ?: emptyList()
+                    line.copy(words = words)
+                },
+            )
+        },
+    )
 
     @Synchronized
     fun deleteDraft() {

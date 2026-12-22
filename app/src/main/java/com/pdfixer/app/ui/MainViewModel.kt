@@ -865,7 +865,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 item.copy(
                     lines = item.lines.map { current ->
-                        if (current.id == lineId) current.copy(box = newBox) else current
+                        if (current.id == lineId) {
+                            current.copy(
+                                box = newBox,
+                                words = BoxEditor.transformWords(current.words.orEmpty(), current.box, newBox),
+                            )
+                        } else {
+                            current
+                        }
                     },
                     layoutFallback = false,
                 )
@@ -956,7 +963,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         exportProgress = ProgressInfo(
                                             stage = PipelineStage.EXPORT,
                                             title = "Building searchable PDF",
-                                            detail = "Page $written of $count: page image plus corrected text layer",
+                                            detail = "Page $written of $count: compressed page image plus word-level text layer",
                                             current = written,
                                             total = count,
                                         ),

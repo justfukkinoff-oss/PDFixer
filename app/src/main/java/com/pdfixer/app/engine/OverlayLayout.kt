@@ -1,6 +1,7 @@
 package com.pdfixer.app.engine
 
 import com.pdfixer.app.domain.model.CoordinateMapper
+import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
 import kotlin.math.max
 import kotlin.math.min
@@ -97,6 +98,7 @@ object OverlayLayout {
     )
 
     private const val FALLBACK_MARGIN = 0.05f
+    private val WHITESPACE = Regex("\\s+")
 
     fun plan(page: PdfPage): OverlayPlan {
         val width = page.widthPt.takeIf { it > 1f } ?: 612f
@@ -104,19 +106,58 @@ object OverlayLayout {
         if (page.lines.none { it.text.isNotBlank() }) return OverlayPlan(emptyList(), page.layoutFallback)
 
         if (!needsFallback(page, width, height)) {
-            val pieces = page.lines.mapNotNull { line ->
+            val pieces = ArrayList<OverlayPiece>()
+            var allLinesValid = true
+            for (line in page.lines) {
                 val text = sanitize(line.text)
-                if (text.isEmpty()) return@mapNotNull null
+                if (text.isEmpty()) continue
                 val clamped = line.box.clamped()
                 val rect = CoordinateMapper.normalizedBoxToPdfRect(clamped, width, height)
-                if (rect.width <= 0.5f || rect.height <= 0.5f) return@mapNotNull null
-                OverlayPiece(text, rect.left, rect.bottom, rect.right, rect.top)
+                if (rect.width <= 0.5f || rect.height <= 0.5f) {
+                    allLinesValid = false
+                    break
+                }
+                // Word boxes keep search hits and highlights on the real words,
+                // even when the line box also covers a line number and its gap.
+                val words = wordPieces(line, width, height)
+                if (words != null) {
+                    pieces += words
+                } else {
+                    pieces += OverlayPiece(text, rect.left, rect.bottom, rect.right, rect.top)
+                }
             }
-            if (pieces.size == page.lines.count { it.text.isNotBlank() } && pieces.isNotEmpty()) {
+            if (allLinesValid && pieces.isNotEmpty()) {
                 return OverlayPlan(pieces, false)
             }
         }
         return OverlayPlan(flowLayout(page, width, height), true)
+    }
+
+    /**
+     * One invisible piece per OCR word, placed at its own box. Returns null
+     * when the line has no usable word boxes or the word count no longer
+     * matches the edited line text, so the caller can use the line box.
+     */
+    private fun wordPieces(line: OcrLine, width: Float, height: Float): List<OverlayPiece>? {
+        val tokens = line.text.trim().split(WHITESPACE).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) return null
+        val wordTokens = ArrayList<Pair<String, com.pdfixer.app.domain.model.NormalizedBox>>()
+        for (word in line.words.orEmpty()) {
+            if (!word.box.isUsable()) return null
+            for (part in word.text.trim().split(WHITESPACE)) {
+                if (part.isNotEmpty()) wordTokens += part to word.box
+            }
+        }
+        if (wordTokens.size != tokens.size) return null
+        val pieces = ArrayList<OverlayPiece>(tokens.size)
+        for (index in tokens.indices) {
+            val text = sanitize(tokens[index])
+            if (text.isEmpty()) return null
+            val rect = CoordinateMapper.normalizedBoxToPdfRect(wordTokens[index].second.clamped(), width, height)
+            if (rect.width <= 0.5f || rect.height <= 0.5f) return null
+            pieces += OverlayPiece(text, rect.left, rect.bottom, rect.right, rect.top)
+        }
+        return pieces
     }
 
     /**

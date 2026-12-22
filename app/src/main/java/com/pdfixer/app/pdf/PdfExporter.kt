@@ -40,17 +40,27 @@ class PdfExporter {
                 if (!imageFile.exists()) {
                     throw IOException("The page image for page ${page.index} is missing.")
                 }
-                val jpeg = try {
+                val originalJpeg = try {
                     imageFile.readBytes()
                 } catch (e: OutOfMemoryError) {
                     throw IOException("Page ${page.index} is too large to export.")
                 }
+                // Recompress the sharp stored page for export so the file stays small.
+                // If compression fails, the original page image is still valid.
+                val compressed = try {
+                    PdfImageCompressor.compress(originalJpeg)
+                } catch (e: Exception) {
+                    null
+                }
+                val jpeg = compressed?.bytes ?: originalJpeg
+                val imageWidth = compressed?.widthPx ?: page.widthPx
+                val imageHeight = compressed?.heightPx ?: page.heightPx
                 val plan = OverlayLayout.plan(page)
                 onPageWritten(position + 1, pages.size)
                 PdfImagePage(
                     jpegBytes = jpeg,
-                    imageWidthPx = page.widthPx,
-                    imageHeightPx = page.heightPx,
+                    imageWidthPx = imageWidth,
+                    imageHeightPx = imageHeight,
                     widthPt = page.widthPt,
                     heightPt = page.heightPt,
                     pieces = plan.pieces,

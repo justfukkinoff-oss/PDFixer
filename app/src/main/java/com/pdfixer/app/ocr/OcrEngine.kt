@@ -10,6 +10,7 @@ import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.pdfixer.app.domain.model.CoordinateMapper
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrWord
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -175,10 +176,26 @@ class MlKitOcrEngine : OcrEngine {
                     bitmapHeight = bitmap.height,
                 )
                 if (!box.isUsable()) continue
+                val words = line.elements.mapNotNull { element ->
+                    val wordText = element.text.trim()
+                    if (wordText.isEmpty()) return@mapNotNull null
+                    val wordRect = element.boundingBox ?: return@mapNotNull null
+                    if (wordRect.width() <= 0 || wordRect.height() <= 0) return@mapNotNull null
+                    val wordBox = CoordinateMapper.pixelBoxToNormalized(
+                        leftPx = wordRect.left,
+                        topPx = wordRect.top,
+                        rightPx = wordRect.right,
+                        bottomPx = wordRect.bottom,
+                        bitmapWidth = bitmap.width,
+                        bitmapHeight = bitmap.height,
+                    )
+                    if (!wordBox.isUsable()) null else OcrWord(text = wordText, box = wordBox)
+                }
                 raw += OcrLine(
                     id = "p$pageIndex-l${lineNumber++}",
                     text = text,
                     box = box,
+                    words = words,
                 )
             }
         }

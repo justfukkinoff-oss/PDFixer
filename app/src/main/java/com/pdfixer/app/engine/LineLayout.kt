@@ -2,6 +2,7 @@ package com.pdfixer.app.engine
 
 import com.pdfixer.app.domain.model.NormalizedBox
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrWord
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -199,7 +200,7 @@ object LineLayout {
         return boxes.map { it?.clamped() ?: bandOf(oldLines).let { NormalizedBox(it.left, it.top, it.right, it.top + it.medianHeight) } }
     }
 
-    /** Keeps old boxes for matching lines; used for normal text edits. */
+    /** Keeps old boxes and word boxes for matching lines; used for normal text edits. */
     fun autoPlaced(
         oldLines: List<OcrLine>,
         texts: List<String>,
@@ -207,11 +208,18 @@ object LineLayout {
         idPrefix: String,
     ): List<OcrLine> {
         val boxes = alignBoxes(oldLines, texts)
+        val oldByText = oldLines.groupBy { normalize(it.text) }
         return texts.mapIndexed { index, text ->
+            val box = boxes[index]
+            val keptWords = oldByText[normalize(text)]
+                ?.firstOrNull { it.box == box }
+                ?.words
+                .orEmpty()
             OcrLine(
                 id = "p$pageIndex-$idPrefix-$index",
                 text = text,
-                box = boxes[index],
+                box = box,
+                words = keptWords,
             )
         }
     }
@@ -229,6 +237,7 @@ object LineLayout {
                 id = "p$pageIndex-$idPrefix-$index",
                 text = text,
                 box = boxes[index],
+                words = emptyList(),
             )
         }
     }
@@ -326,5 +335,29 @@ object BoxEditor {
         val top = box.top.coerceIn(0f, max(0f, 1f - MIN_HEIGHT))
         val bottom = (box.bottom + dy).coerceIn(top + MIN_HEIGHT, 1f)
         return NormalizedBox(left, top, right, bottom)
+    }
+
+    /**
+     * Moves or scales word boxes together with their line box, so search hits
+     * stay on the words after a box is dragged in the preview.
+     */
+    fun transformWords(
+        words: List<OcrWord>,
+        oldLineBox: NormalizedBox,
+        newLineBox: NormalizedBox,
+    ): List<OcrWord> {
+        if (words.isEmpty() || !oldLineBox.isUsable() || !newLineBox.isUsable()) return emptyList()
+        val sx = newLineBox.width / oldLineBox.width
+        val sy = newLineBox.height / oldLineBox.height
+        val moved = words.map { word ->
+            val box = NormalizedBox(
+                left = (newLineBox.left + (word.box.left - oldLineBox.left) * sx).coerceIn(0f, 1f),
+                top = (newLineBox.top + (word.box.top - oldLineBox.top) * sy).coerceIn(0f, 1f),
+                right = (newLineBox.left + (word.box.right - oldLineBox.left) * sx).coerceIn(0f, 1f),
+                bottom = (newLineBox.top + (word.box.bottom - oldLineBox.top) * sy).coerceIn(0f, 1f),
+            )
+            word.copy(box = box)
+        }
+        return if (moved.all { it.box.isUsable() }) moved else emptyList()
     }
 }

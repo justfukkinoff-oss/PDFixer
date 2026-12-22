@@ -40,11 +40,19 @@ data class NormalizedBox(
     )
 }
 
+/** One OCR word with its own page box, so PDF search hits land on the right word. */
+data class OcrWord(
+    val text: String,
+    val box: NormalizedBox,
+)
+
 /** One OCR text line. [box] maps the line back to the page image. */
 data class OcrLine(
     val id: String,
     val text: String,
     val box: NormalizedBox,
+    /** Word boxes from OCR. Empty when the page has no word-level boxes. */
+    val words: List<OcrWord> = emptyList(),
 )
 
 /**
