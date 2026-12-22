@@ -14,22 +14,20 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionSpec
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
-import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.TlsVersion
-import okio.BufferedSink
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.net.ConnectException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.util.Base64
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import kotlin.coroutines.resume
@@ -311,7 +309,7 @@ class OpenAiCompatibleAiService(
             rawModel
         }
 
-        val payload = buildChatPayload(model, systemPrompt, userText, images.size)
+        val payload = buildChatPayload(model, systemPrompt, userText, images)
         applyProviderOptions(payload, url.host, model)
         var fallbackUsed = false
         var fieldRetries = 0
@@ -319,14 +317,10 @@ class OpenAiCompatibleAiService(
         var networkTries = 0
 
         while (true) {
-            val json = payload.toString()
-            // Image requests write the base64 straight to the socket, so a big
-            // page image is never copied into one huge JSON string in memory.
-            val body = if (images.isEmpty()) {
-                json.toRequestBody(JSON_MEDIA_TYPE)
-            } else {
-                JsonWithImagesRequestBody(json, images, JSON_MEDIA_TYPE)
-            }
+            // Text fixes and page images use the same standard JSON request
+            // body. Page images are small (1600 px JPEG), so the inline base64
+            // string stays small too.
+            val body = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
             val request = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $key")
@@ -376,6 +370,10 @@ class OpenAiCompatibleAiService(
                 if (e.code == 400 && AiModelCatalog.looksLikeContextTooLong(e.body)) {
                     throw AiContextTooLongException(httpErrorMessage(e))
                 }
+                if (e.code == 503 && looksLikeRoutingUnavailable(e.body)) {
+                    // Retrying cannot help when no provider meets the routing rules.
+                    throw AiException(httpErrorMessage(e))
+                }
                 if (isRetryableHttp(e.code) && httpRetries < MAX_HTTP_RETRIES) {
                     val wait = retryDelayMs(e, httpRetries)
                     if (wait != null) {
@@ -417,15 +415,15 @@ class OpenAiCompatibleAiService(
         return text.trim()
     }
 
-    private fun buildChatPayload(
+    internal fun buildChatPayload(
         model: String,
         systemPrompt: String,
         userText: String,
-        imageCount: Int,
+        images: List<ByteArray>,
     ): JsonObject {
         val userMessage = JsonObject().apply {
             addProperty("role", "user")
-            if (imageCount == 0) {
+            if (images.isEmpty()) {
                 addProperty("content", userText)
             } else {
                 add(
@@ -437,14 +435,17 @@ class OpenAiCompatibleAiService(
                                 addProperty("text", userText)
                             },
                         )
-                        for (index in 0 until imageCount) {
+                        for (jpeg in images) {
                             add(
                                 JsonObject().apply {
                                     addProperty("type", "image_url")
                                     add(
                                         "image_url",
                                         JsonObject().apply {
-                                            addProperty("url", pdfixerImageToken(index))
+                                            addProperty(
+                                                "url",
+                                                "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(jpeg),
+                                            )
                                         },
                                     )
                                 },
@@ -943,7 +944,8 @@ class OpenAiCompatibleAiService(
 
     private fun httpErrorMessage(failure: HttpFailure): String {
         val code = failure.code
-        val base = when (code) {
+        val hint = providerErrorHint(code, failure.body)
+        val base = hint ?: when (code) {
             400 -> "The AI service rejected the request (400). Check the model name in AI settings."
             401 -> "The AI service rejected the key (401). Check the API key in AI settings."
             403 -> "The AI service refused this key or model (403). Check AI settings and model access."
@@ -954,6 +956,7 @@ class OpenAiCompatibleAiService(
             in 500..599 -> "The AI service had a problem ($code). Try again in a moment."
             else -> "The AI service refused the request ($code)."
         }
+        if (hint != null) return hint
         val detail = parseErrorDetail(failure.body) ?: bodySnippet(failure.body).ifEmpty { null }
         return if (detail.isNullOrEmpty()) base else "$base $detail"
     }
@@ -1092,112 +1095,27 @@ class OpenAiCompatibleAiService(
     ) : Exception(userMessage)
 }
 
-/** Placeholder written in the JSON template and replaced with the image URL while sending. */
-internal fun pdfixerImageToken(index: Int): String = "__PDFIXER_IMAGE_${index}__"
+/** True when a 503 says the account's model, privacy, or routing rules leave no provider. */
+internal fun looksLikeRoutingUnavailable(body: String): Boolean {
+    val lower = body.lowercase()
+    return lower.contains("no available model provider") ||
+        lower.contains("routing requirements") ||
+        lower.contains("no endpoints available matching") ||
+        lower.contains("no allowed providers are available")
+}
 
 /**
- * Streams a chat JSON request that contains page images.
- *
- * [template] is the normal request JSON where each image URL is a
- * [pdfixerImageToken] placeholder. While writing, each placeholder becomes
- * `"data:image/jpeg;base64,..."` and the JPEG bytes are base64-encoded
- * straight into the socket buffer. No base64 String, no second JSON String and
- * no full UTF-8 copy of the request are held in memory.
+ * Extra guidance for provider 503 replies that the user can act on. Returns
+ * null for a normal overloaded-service reply, which only needs a retry.
  */
-internal class JsonWithImagesRequestBody(
-    private val template: String,
-    private val images: List<ByteArray>,
-    private val mediaType: MediaType,
-) : RequestBody() {
-    override fun contentType(): MediaType = mediaType
-
-    override fun contentLength(): Long {
-        var length = template.toByteArray(Charsets.UTF_8).size.toLong()
-        for (index in images.indices) {
-            val token = "\"" + pdfixerImageToken(index) + "\""
-            if (!template.contains(token)) continue
-            length -= token.toByteArray(Charsets.UTF_8).size.toLong()
-            length += 2 + IMAGE_URL_PREFIX.length + base64Length(images[index].size)
-        }
-        return length
-    }
-
-    override fun writeTo(sink: BufferedSink) {
-        val bytes = template.toByteArray(Charsets.UTF_8)
-        var cursor = 0
-        for (index in images.indices) {
-            val tokenBytes = ("\"" + pdfixerImageToken(index) + "\"").toByteArray(Charsets.UTF_8)
-            val at = indexOf(bytes, tokenBytes, cursor)
-            if (at < 0) continue
-            sink.write(bytes, cursor, at - cursor)
-            sink.writeByte('"'.code)
-            sink.writeUtf8(IMAGE_URL_PREFIX)
-            writeBase64(sink, images[index])
-            sink.writeByte('"'.code)
-            cursor = at + tokenBytes.size
-        }
-        sink.write(bytes, cursor, bytes.size - cursor)
-    }
-
-    private fun base64Length(size: Int): Long = 4L * ((size + 2L) / 3L)
-
-    private fun indexOf(haystack: ByteArray, needle: ByteArray, from: Int): Int {
-        if (needle.isEmpty()) return from
-        val last = haystack.size - needle.size
-        var i = from
-        while (i <= last) {
-            var matched = true
-            for (j in needle.indices) {
-                if (haystack[i + j] != needle[j]) {
-                    matched = false
-                    break
-                }
-            }
-            if (matched) return i
-            i += 1
-        }
-        return -1
-    }
-
-    private fun writeBase64(sink: BufferedSink, data: ByteArray) {
-        val out = ByteArray(4096)
-        var outPos = 0
-        var i = 0
-        fun flushOut() {
-            if (outPos > 0) {
-                sink.write(out, 0, outPos)
-                outPos = 0
-            }
-        }
-        while (i + 3 <= data.size) {
-            if (outPos + 4 > out.size) flushOut()
-            val n = ((data[i].toInt() and 0xFF) shl 16) or
-                ((data[i + 1].toInt() and 0xFF) shl 8) or
-                (data[i + 2].toInt() and 0xFF)
-            out[outPos++] = BASE64_ALPHABET[(n ushr 18) and 63].code.toByte()
-            out[outPos++] = BASE64_ALPHABET[(n ushr 12) and 63].code.toByte()
-            out[outPos++] = BASE64_ALPHABET[(n ushr 6) and 63].code.toByte()
-            out[outPos++] = BASE64_ALPHABET[n and 63].code.toByte()
-            i += 3
-        }
-        val left = data.size - i
-        if (left > 0) {
-            if (outPos + 4 > out.size) flushOut()
-            val n = if (left == 2) {
-                ((data[i].toInt() and 0xFF) shl 16) or ((data[i + 1].toInt() and 0xFF) shl 8)
-            } else {
-                (data[i].toInt() and 0xFF) shl 16
-            }
-            out[outPos++] = BASE64_ALPHABET[(n ushr 18) and 63].code.toByte()
-            out[outPos++] = BASE64_ALPHABET[(n ushr 12) and 63].code.toByte()
-            out[outPos++] = if (left == 2) BASE64_ALPHABET[(n ushr 6) and 63].code.toByte() else '='.code.toByte()
-            out[outPos++] = '='.code.toByte()
-        }
-        flushOut()
-    }
-
-    private companion object {
-        const val IMAGE_URL_PREFIX = "data:image/jpeg;base64,"
-        const val BASE64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+internal fun providerErrorHint(code: Int, body: String): String? {
+    if (code != 503) return null
+    val lower = body.lowercase()
+    return when {
+        looksLikeRoutingUnavailable(body) ->
+            "The AI service found no provider for this image with your current model and privacy or routing settings (503). Pick another vision model in AI settings. On OpenRouter, a free model also needs the free-endpoint privacy options turned on."
+        lower.contains("content safety screening") || lower.contains("safety screening is temporarily unavailable") ->
+            "The provider's image safety check is unavailable right now (503). This is a provider problem, not a problem with your page. Retry later, or pick another provider or vision model."
+        else -> null
     }
 }
