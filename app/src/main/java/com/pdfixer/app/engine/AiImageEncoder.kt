@@ -17,7 +17,7 @@ import kotlin.math.roundToInt
  * encoder retries once at a smaller size instead of failing the request.
  */
 object AiImageEncoder {
-    const val DEFAULT_MAX_DIMENSION = 1600
+    const val DEFAULT_MAX_DIMENSION = 1536
     const val DEFAULT_QUALITY = 82
     private const val OOM_RETRY_DIMENSION = 1024
     private const val OOM_RETRY_QUALITY = 70
@@ -47,8 +47,9 @@ object AiImageEncoder {
             if (originalWidth <= 0 || originalHeight <= 0) return null
 
             // Pick a power-of-two sample size so the long side lands close to
-            // maxDimension (for a 3508 px page at 1600 px, sample = 2 gives
-            // 1754 px). That avoids decoding the full 35 MB page first.
+            // maxDimension (for a 3508 px page at 1536 px, sample = 2 gives
+            // 1754 px, then the small scale below lands at 1536 px). That avoids
+            // decoding the full 35 MB page first.
             val longSide = max(originalWidth, originalHeight)
             var sample = 1
             while (longSide / (sample * 2) >= maxDimension) {

@@ -51,7 +51,7 @@ Drafts are saved automatically while you type, while the AI streams, and when bo
 
 - OCR runs one page at a time, recycles each bitmap, and closes the ML Kit recognizer after the import so the editor does not keep the OCR model in memory. The contrast and upscale retries only run on small, low-DPI pages, so a 300 DPI page never becomes an ~80 MB bitmap.
 - A memory cleanup runs after OCR, and import, AI fix, and photo description jobs catch out-of-memory errors and show a message instead of closing the app.
-- Photo descriptions send a 1600 px RGB_565 JPEG. The page is sampled straight to that size and the full-resolution bitmap is never decoded for AI. The small JPEG goes into the same standard JSON request body as text fixes, so both paths share one tested request format.
+- Photo descriptions send a 1536 px RGB_565 JPEG. The page is sampled straight to that size and the full-resolution bitmap is never decoded for AI. The small JPEG goes into the same standard JSON request body as text fixes, so both paths share one tested request format.
 - The preview decodes one sampled RGB_565 page image at a time (about half the memory of ARGB_8888) and recycles it when the preview closes or the page changes.
 - Draft saves stream JSON directly to the file and load through a buffered reader, so a large document does not build one giant string in memory.
 - Finished AI parts drop their duplicate original and corrected text copies. Undo history is capped by total text size as well as step count.

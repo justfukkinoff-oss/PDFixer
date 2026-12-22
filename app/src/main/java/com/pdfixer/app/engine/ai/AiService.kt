@@ -92,10 +92,11 @@ interface AiService {
         onStream: (AiStreamUpdate) -> Unit = {},
     ): String
 
-    /** Sends one page image to a vision-capable model and returns a detailed description. */
+    /** Sends one page image, with its prompt and OCR text first, to a vision-capable model. */
     suspend fun describeImage(
         pageImageJpeg: ByteArray,
         instruction: String,
+        pageText: String,
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit = {},
@@ -247,6 +248,7 @@ class OpenAiCompatibleAiService(
     override suspend fun describeImage(
         pageImageJpeg: ByteArray,
         instruction: String,
+        pageText: String,
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit,
@@ -256,6 +258,11 @@ class OpenAiCompatibleAiService(
             append("Look at the attached page image.\n\n")
             append("What to describe: ")
             append(instruction.trim().ifEmpty { "Describe the page in detail." }.take(MAX_DESCRIBE_INSTRUCTION_CHARS))
+            val ocrText = pageText.trim().take(MAX_DESCRIBE_PAGE_TEXT_CHARS)
+            if (ocrText.isNotEmpty()) {
+                append("\n\nText already read from this page (may contain OCR errors):\n")
+                append(ocrText)
+            }
         }
         val reply = chat(
             settings = settings,
@@ -318,7 +325,7 @@ class OpenAiCompatibleAiService(
 
         while (true) {
             // Text fixes and page images use the same standard JSON request
-            // body. Page images are small (1600 px JPEG), so the inline base64
+            // body. Page images are small (1536 px JPEG), so the inline base64
             // string stays small too.
             val body = payload.toString().toRequestBody(JSON_MEDIA_TYPE)
             val request = Request.Builder()
@@ -442,6 +449,8 @@ class OpenAiCompatibleAiService(
                                     add(
                                         "image_url",
                                         JsonObject().apply {
+                                            // java.util.Base64 never wraps lines, like
+                                            // Android's Base64.NO_WRAP, so JSON strings stay valid.
                                             addProperty(
                                                 "url",
                                                 "data:image/jpeg;base64," + Base64.getEncoder().encodeToString(jpeg),
@@ -987,6 +996,7 @@ class OpenAiCompatibleAiService(
         private const val MAX_SAMPLE_CHARS = 8_000
         private const val MAX_PAGE_CHARS = 30_000
         private const val MAX_DESCRIBE_INSTRUCTION_CHARS = 2000
+        private const val MAX_DESCRIBE_PAGE_TEXT_CHARS = 12_000
         private const val MAX_HTTP_RETRIES = 2
         private const val MAX_RETRY_WAIT_MS = 8_000L
         private const val USER_AGENT = "PDFixer/1.1 (Android)"

@@ -1910,6 +1910,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val reply = aiService.describeImage(
                 pageImageJpeg = jpeg,
                 instruction = session.instruction,
+                pageText = page.lines.joinToString("\n") { it.text },
                 settings = state.aiSettings.copy(model = visionModel),
                 apiKey = key,
                 onStream = { update ->
