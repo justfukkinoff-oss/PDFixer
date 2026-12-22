@@ -13,6 +13,8 @@ data class OverlayPiece(
     val bottom: Float,
     val right: Float,
     val top: Float,
+    /** Adds a real space glyph after this piece so text tools read spaces between words. */
+    val trailingSpace: Boolean = false,
 )
 
 data class OverlayPlan(
@@ -155,7 +157,14 @@ object OverlayLayout {
             if (text.isEmpty()) return null
             val rect = CoordinateMapper.normalizedBoxToPdfRect(wordTokens[index].second.clamped(), width, height)
             if (rect.width <= 0.5f || rect.height <= 0.5f) return null
-            pieces += OverlayPiece(text, rect.left, rect.bottom, rect.right, rect.top)
+            pieces += OverlayPiece(
+                text = text,
+                left = rect.left,
+                bottom = rect.bottom,
+                right = rect.right,
+                top = rect.top,
+                trailingSpace = index < tokens.lastIndex,
+            )
         }
         return pieces
     }

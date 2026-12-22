@@ -17,18 +17,19 @@ data class CompressedPageImage(
  * Re-encodes flattened page JPEGs for export.
  *
  * Raster pages are stored sharp (200-300 DPI, JPEG 94) for OCR and preview.
- * Export embeds the same visual page, but at a smaller size and JPEG quality so
- * the searchable PDF does not grow to many times the source file size. The
- * invisible text layer keeps its normalized boxes, so it still lines up after
- * the image is scaled.
+ * Export embeds the same visual page at a small size and low JPEG quality so
+ * large case files stay easy to upload. Tools read the invisible text layer;
+ * the page image is only for reading on screen, and a sharper copy can be
+ * made later from the page if needed. The invisible text layer keeps its
+ * normalized boxes, so it still lines up after the image is scaled.
  */
 object PdfImageCompressor {
 
-    /** Longest side of an exported page image. About 1700 px is clear for text. */
-    const val MAX_LONG_SIDE_PX = 1700
+    /** Longest side of an exported page image. 1100 px stays readable and small. */
+    const val MAX_LONG_SIDE_PX = 1100
 
     /** JPEG quality for exported page images. */
-    const val JPEG_QUALITY = 76
+    const val JPEG_QUALITY = 50
 
     /** Decode bound before scaling, so huge pages never decode at full size. */
     private const val MAX_DECODE_LONG_SIDE_PX = MAX_LONG_SIDE_PX * 2

@@ -147,6 +147,8 @@ object SearchablePdfWriter {
             val boxWidth = max(1f, piece.right - piece.left)
             val boxHeight = max(1f, piece.top - piece.bottom)
             val fontSize = max(1.5f, boxHeight * 0.82f)
+            // Measure the word only, so a space added for text extraction never
+            // shrinks the word inside its search box.
             val naturalWidth = PdfFontMetrics.measure(piece.text, fontSize)
             if (naturalWidth <= 0.01f) continue
             val horizontal = (boxWidth / naturalWidth).coerceIn(0.05f, 1.6f)
@@ -157,7 +159,8 @@ object SearchablePdfWriter {
             val y = piece.bottom + boxHeight * 0.10f
             ascii("${format(a)} 0 0 ${format(d)} ${format(x)} ${format(y)} Tm\n")
             ascii("(")
-            out.write(encodeForPdf(piece.text))
+            val shown = if (piece.trailingSpace) "${piece.text} " else piece.text
+            out.write(encodeForPdf(shown))
             ascii(") Tj\n")
         }
         ascii("ET\n")

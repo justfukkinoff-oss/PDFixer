@@ -1,6 +1,6 @@
 # PDFixer
 
-A dummy-proof Android app for cleaning PDFs. PDFixer opens straight to a text editor. Upload a PDF, watch it split into pages and read by on-device OCR, edit the text with simple tools, fix it with your own AI model in a chat, check the text positions on the page preview, and export a new searchable PDF.
+A dummy-proof Android app for cleaning PDFs. PDFixer opens straight to a text editor. Upload a PDF, watch it split into pages and read (text-layer reuse for PDFixer exports, on-device OCR for other PDFs), edit the text with simple tools, fix it with your own AI model in a chat, check the text positions on the page preview, and export a new searchable PDF.
 
 **Kotlin · Jetpack Compose · MVVM · minSdk 26 · targetSdk 35**
 
@@ -25,9 +25,9 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
 
 ## How it works
 
-1. **Upload** — The app opens directly to the text editor with an **Upload PDF** button in the center. Pick any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200, 250, or 300 DPI (default 300). The original text layer is discarded, so broken text can never leak into the new file.
-2. **Live import status** — A status bar at the top and a progress panel show each stage in real time: opening the PDF, converting page images, then OCR page by page with a page counter and line count. Import can be cancelled.
-3. **OCR and boxes** — On-device ML Kit text recognition runs page by page on a background thread with a timeout. Blank or low-contrast pages get a contrast-enhanced retry and a 1.5x upscale retry before they are reported as blank. Every line stores its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. Every line also keeps the box of each ML Kit word. The exporter places each word at its own box, so search hits and highlights land on the real word even when a line number and body text share one OCR line with a wide gap between them. The OCR model is released as soon as the import finishes. When text edits change the line count, `LineLayout` keeps the old box of every line that still matches an old line and places new or rewritten lines between their nearest matched neighbours. Removing a header or footer therefore leaves the text below on its original lines, and pages with all lines removed export with no text overlay and no error.
+1. **Upload** — The app opens directly to the text editor with an **Upload PDF** button in the center. Pick any PDF with the system file picker (SAF OpenDocument). PDFixer copies it to private storage and rasterizes each page with `PdfRenderer` at 200, 250, or 300 DPI (default 300). For a PDF that PDFixer exported itself, the embedded text layer is read back with its word boxes, so OCR does not run. For any other PDF, the old text layer is discarded and on-device OCR reads the page images, so broken text can never leak into the new file.
+2. **Live import status** — A status bar at the top and a progress panel show each stage in real time: opening the PDF, converting page images, then reading the text page by page (from the text layer or with OCR) with a page counter and line count. Import can be cancelled.
+3. **OCR and boxes** — On-device ML Kit text recognition runs page by page on a background thread with a timeout when the PDF has no PDFixer text layer. Blank or low-contrast pages get a contrast-enhanced retry and a 1.5x upscale retry before they are reported as blank. Every line stores its text, a normalized bounding box (0..1 from the top-left), and the page pixel size. Every line also keeps the box of each ML Kit word. The exporter places each word at its own box, so search hits and highlights land on the real word even when a line number and body text share one OCR line with a wide gap between them. The OCR model is released as soon as the import finishes. When text edits change the line count, `LineLayout` keeps the old box of every line that still matches an old line and places new or rewritten lines between their nearest matched neighbours. Removing a header or footer therefore leaves the text below on its original lines, and pages with all lines removed export with no text overlay and no error.
 4. **Edit** — When OCR finishes, the text loads into the editor. The bottom quick-access toolbar holds:
    - **Undo** and **Redo** with text snapshots, including box moves.
    - **Find & Replace** with live match counts, replace first or all, match case, whole word, and an optional regex mode.
@@ -42,7 +42,7 @@ You need JDK 17 and Android SDK platform 35 with build-tools 35.0.0. The debug b
 6. **Describe photos and diagrams (vision model)** — Pages with little or no OCR text show a photo hint banner after import, and **Describe photos with AI** is always in the chat and the top menu. A page picker shows thumbnails, pre-selects likely photo or diagram pages, and lets you edit the description prompt. Only the chosen page images go to the separate **photo description model** in AI settings. That model can be a vision model while text fixes keep their own text model. Each finished description is appended under its page as searchable text and saved at once. Retry sends only the pages that are not described yet.
 7. **Check text positions** — The preview opens from **Preview & Export** or from the finish dialog. The page image is shown with a shaded box for every text line. Pinch with two fingers or use the **− / + / Fit** zoom controls and two-finger pan to zoom in up to 5x for precise edits. Tap a box to select it. Drag a box up or down to move it, or drag the corner dot to change its height. Box side edges are locked to the page margins so every box stays aligned side to side. This matters for searching, highlighting, and redaction on the finished PDF. **Reset page** spreads the boxes again, and the page can be changed with the arrows.
 8. **Export** — Always a **new file** through SAF CreateDocument:
-   - **Searchable PDF**: compressed page JPEGs plus a word-level invisible text layer (PDF text rendering mode `3 Tr`). Page images are recompressed at export to at most 1700 px on the long side with JPEG quality 76, so the output stays much smaller than a full-resolution raster PDF. If a line is edited so its word count no longer matches the OCR words, that line falls back to its line box.
+   - **Searchable PDF**: compressed page JPEGs plus a word-level invisible text layer (PDF text rendering mode `3 Tr`). Page images are recompressed at export to at most 1100 px on the long side with JPEG quality 50, so large case files stay small enough to upload in bulk. The text layer is real PDF text and includes spaces between word pieces, so RAG apps and other text tools can read it without OCR. When a PDFixer export is uploaded back into PDFixer, `PdfTextLayerReader` reads that layer and skips OCR. If a line is edited so its word count no longer matches the OCR words, that line falls back to its line box.
    - **Plain text (.txt)** and **Markdown (.md)**.
 
 Drafts are saved automatically while you type, while the AI streams, and when box edits end. They are restored on the next launch, including both AI sessions (text fixes and photo descriptions), so a retry after closing the app still sends only the remaining parts.
@@ -50,6 +50,7 @@ Drafts are saved automatically while you type, while the AI streams, and when bo
 ## Memory and speed
 
 - OCR runs one page at a time, recycles each bitmap, and closes the ML Kit recognizer after the import so the editor does not keep the OCR model in memory. The contrast and upscale retries only run on small, low-DPI pages, so a 300 DPI page never becomes an ~80 MB bitmap.
+- A PDFixer export uploaded again reads its embedded text layer directly: no OCR passes run, and the word boxes come back from the PDF itself.
 - A memory cleanup runs after OCR, and import, AI fix, and photo description jobs catch out-of-memory errors and show a message instead of closing the app.
 - Photo descriptions send a 1536 px RGB_565 JPEG. The page is sampled straight to that size and the full-resolution bitmap is never decoded for AI. The small JPEG goes into the same standard JSON request body as text fixes, so both paths share one tested request format.
 - The preview decodes one sampled RGB_565 page image at a time (about half the memory of ARGB_8888) and recycles it when the preview closes or the page changes.
@@ -63,7 +64,7 @@ PDFixer follows Material 3 with a modern black, gray, blue, and cyan palette. Th
 
 ## Rasterization trade-offs
 
-Flattening removes the old text layer and gives one predictable visual source of truth. The cost is that the new PDF stores page images plus a new text layer, not vector text.
+Flattening removes the old text layer and gives one predictable visual source of truth. The cost is that the new PDF stores page images plus a new text layer, not vector text. The one exception is a PDFixer export uploaded again: its text layer is read back and reused, so no new OCR runs.
 
 | DPI | A4-like page pixels | Trade-off |
 | --- | --- | --- |
@@ -73,7 +74,7 @@ Flattening removes the old text layer and gives one predictable visual source of
 
 Each page is rasterized, OCRed, and exported one at a time so every page bitmap is not held in memory at once. A very large page at high DPI can run out of memory; PDFixer reports this and suggests a lower DPI. Pages with tiny PDF dimensions are enlarged at the same aspect ratio to at least 1280 px on the long side and 64 px on the short side before OCR, so ML Kit's 32 px minimum does not reject compressed PDFs.
 
-Export compression is separate from import DPI. The stored page images stay sharp for OCR and preview, while the exported PDF embeds smaller JPEG copies (long side at most 1700 px, quality 76). Moving or resizing a line box in the preview moves or scales its word boxes too, so search hits stay aligned.
+Export compression is separate from import DPI. The stored page images stay sharp for OCR and preview, while the exported PDF embeds much smaller JPEG copies (long side at most 1100 px, quality 50). Moving or resizing a line box in the preview moves or scales its word boxes too, so search hits stay aligned.
 
 The new PDF's text layer uses standard Helvetica with WinAnsi encoding, so Latin text, numbers, and common punctuation stay searchable. Characters outside that set cannot be represented by this lightweight built-in font and may not search correctly.
 
@@ -113,7 +114,8 @@ The JVM tests cover:
 - **Find & replace** — `FindReplaceEngineTest`: plain, match case, whole word, regex, replace all, and replace first.
 - **Bitmap-to-PDF coordinate scaling** — `CoordinateScalingTest`: pixel-to-normalized conversion, top-left to PDF bottom-left mapping, DPI sizes, round trips, and overlay fallback.
 - **Word-level PDF text layout** — `OverlayWordLayoutTest`: line numbers and body words use their own boxes, corrected words keep their boxes, word-count changes fall back to the line box, and preview box drags move or scale word boxes.
-- **Export PDF compression** — `PdfImageCompressorTest`: long side cap, aspect ratio, landscape pages, small images, and quality constants.
+- **Export PDF compression** — `PdfImageCompressorTest`: long side cap (1100 px), aspect ratio, landscape pages, small images, and quality constants (quality 50).
+- **Text layer reuse without OCR** — `PdfTextLayerReaderTest`: word boxes and text come back from a PDFixer export with no OCR, line-level pieces stay line pieces, blank pages stay empty, older exports without trailing spaces still parse, and other PDFs return null.
 - **Photo descriptions** — `PhotoDescriptionsTest`: photo-page detection, appending descriptions without changing the image, and separate boxes.
 - **Image request payload** — `ImageChatPayloadTest`: text requests keep a plain string message, photo requests use the standard `image_url` content part with a `data:image/jpeg;base64,` URL, padding cases decode back to the exact JPEG bytes, and a large image round-trips inside the JSON body.
 - **Provider 503 hints** — `ProviderErrorHintTest`: tailored advice for OpenRouter routing/privacy 503 replies and provider image safety screening 503 replies, with no special hint for a normal overload.
@@ -128,7 +130,7 @@ app/src/main/java/com/pdfixer/app/
   engine/            Cleanup, line layout and box editing, document text codec,
                      find/replace, spellchecker, overlay layout, searchable PDF writer, AI parser
   ocr/               Pluggable OcrEngine + ML Kit implementation + image ops
-  pdf/               PdfRenderer flattener + streaming PdfExporter
+  pdf/               PdfRenderer flattener, streaming PdfExporter, image compressor, text-layer reader
   data/              DraftStore (versioned draft autosave)
   security/          SecureKeyStore (Android Keystore AES-GCM)
   ui/                Editor screen, AI chat overlay, photo picker, box preview, theme,
@@ -140,6 +142,7 @@ app/src/main/java/com/pdfixer/app/
 
 - ML Kit's bundled Latin text recognizer is used. Other scripts need a different `OcrEngine`.
 - OCR quality depends on scan quality, skew, and DPI. The editor is designed to catch and fix mistakes, not to hide them.
+- Skipping OCR on upload works for PDFs written by PDFixer. Other PDFs use on-device OCR.
 - The PDF text layer does not change the visible page image. Text edits are for searching, copying, and text exports.
 - The spellchecker uses a bundled word list, so names, addresses, and legal terms are often counted as suspects.
 - Only the debug APK is built. Release signing and store packaging are not configured.

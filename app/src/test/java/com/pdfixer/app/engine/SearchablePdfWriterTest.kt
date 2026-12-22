@@ -114,6 +114,31 @@ class SearchablePdfWriterTest {
     }
 
     @Test
+    fun trailingSpaceIsAddedForExtractionWithoutShrinkingTheWord() {
+        val out = ByteArrayOutputStream()
+        SearchablePdfWriter.write(
+            out,
+            listOf(
+                imagePage(
+                    pieces = listOf(
+                        OverlayPiece("Brianna", 100f, 200f, 150f, 220f, trailingSpace = true),
+                    ),
+                ),
+            ),
+        )
+        val text = String(out.toByteArray(), Charsets.ISO_8859_1)
+        assertTrue(text.contains("(Brianna ) Tj"))
+        val fontSize = 20f * 0.82f
+        val naturalWidth = PdfFontMetrics.measure("Brianna", fontSize)
+        // 50 pt wide box: below the 1.6x width clamp, so a space measured into
+        // the width would change the result.
+        val expectedA = fontSize * (50f / naturalWidth)
+        val matrixLine = Regex("([0-9.]+) 0 0 ([0-9.]+) 100 202 Tm").find(text)
+        assertTrue("Expected a Tm line for the word, got:\n${text.takeLast(500)}", matrixLine != null)
+        assertEquals(expectedA, matrixLine!!.groupValues[1].toFloat(), 0.05f)
+    }
+
+    @Test
     fun encodeForPdfEscapesDelimitersAndLigatures() {
         val encoded = String(SearchablePdfWriter.encodeForPdf("a(b)c\\ ﬁ"), Charsets.ISO_8859_1)
         assertEquals("a\\(b\\)c\\\\ fi", encoded)

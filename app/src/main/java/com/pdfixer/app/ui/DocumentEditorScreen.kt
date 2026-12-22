@@ -524,7 +524,7 @@ private fun ImportStatusBar(progress: ProgressInfo?) {
     val stage = progress?.stage ?: PipelineStage.FLATTEN
     val isOcr = stage == PipelineStage.OCR
     val step = if (isOcr) 2 else 1
-    val stageLabel = if (isOcr) "Reading text (OCR)" else "Splitting PDF"
+    val stageLabel = if (isOcr) "Reading text" else "Splitting PDF"
     val fraction = progress?.fraction
     Surface(color = MaterialTheme.colorScheme.primaryContainer) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
@@ -652,14 +652,14 @@ private fun ImportCenterPanel(progress: ProgressInfo?, onCancel: () -> Unit) {
                     )
                     StagePill(
                         number = 2,
-                        label = "Read text (OCR)",
+                        label = "Read text",
                         state = if (isOcr) StagePillState.ACTIVE else StagePillState.WAITING,
                         modifier = Modifier.weight(1f),
                     )
                 }
                 Spacer(Modifier.height(16.dp))
                 Text(
-                    text = "Every page is rendered at high quality, then read on this device. The status bar above updates as each page finishes.",
+                    text = "Every page is rendered, then its text is read on this device. PDFixer exports keep their text layer, so they are read again without OCR.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
@@ -1408,7 +1408,7 @@ internal fun ExportOptionsDialog(onDismiss: () -> Unit, onPick: (ExportFormat) -
             ExportChoice(
                 icon = Icons.Rounded.PictureAsPdf,
                 title = "Searchable PDF with corrected text",
-                description = "Compressed page images plus corrected text placed word by word in the boxes you checked. Search, copy, highlight, and redact in any PDF viewer.",
+                description = "Small compressed page images plus corrected text placed word by word. Search, copy, highlight, and redact in other PDF tools. Upload it to PDFixer again and OCR is skipped.",
                 primary = true,
                 onClick = { onPick(ExportFormat.PDF) },
             )

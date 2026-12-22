@@ -47,6 +47,7 @@ import com.pdfixer.app.ocr.MlKitOcrEngine
 import com.pdfixer.app.ocr.OcrEngine
 import com.pdfixer.app.pdf.PdfExporter
 import com.pdfixer.app.pdf.PdfFlattener
+import com.pdfixer.app.pdf.PdfTextLayerReader
 import com.pdfixer.app.security.SecureKeyStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -93,6 +94,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val blankPages: Int,
         val emptyPages: Int,
         val totalLines: Int,
+        val usedTextLayer: Boolean,
     )
 
     init {
@@ -226,7 +228,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // ---------------------------------------------------------------------
-    // Import: split PDF into page images, then OCR each page
+    // Import: split PDF into page images, then reuse its text layer or OCR
     // ---------------------------------------------------------------------
 
     fun cancelProcessing() {
@@ -316,11 +318,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
 
+                    // PDFixer exports hold their cleaned text as real PDF text.
+                    // Read that layer back so a re-uploaded export needs no OCR.
+                    val textLayer = PdfTextLayerReader.read(draftStore.sourcePdfFile)
+                        ?.takeIf { it.pages.size == rasters.size }
+                    val usingTextLayer = textLayer != null
                     updateProcessing(
                         ProgressInfo(
                             stage = PipelineStage.OCR,
-                            title = "Reading text with OCR",
-                            detail = "Starting on-device text recognition…",
+                            title = if (usingTextLayer) "Reading embedded text" else "Reading text with OCR",
+                            detail = if (usingTextLayer) {
+                                "Using the PDF text layer. OCR is not needed."
+                            } else {
+                                "Starting on-device text recognition…"
+                            },
                             current = 0,
                             total = rasters.size,
                         ),
@@ -331,25 +342,32 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var totalLines = 0
                     for ((position, raster) in rasters.withIndex()) {
                         currentCoroutineContext().ensureActive()
-                        val bitmap = try {
-                            BitmapFactory.decodeFile(raster.imagePath)
-                        } catch (e: OutOfMemoryError) {
-                            null
-                        } ?: throw IOException(
-                            "Page ${raster.index} was too large to read on this phone. Close other apps, or pick a lower OCR quality (DPI) and import again.",
-                        )
-                        val ocr = try {
-                            ocrEngine.recognize(bitmap, raster.index)
-                        } finally {
-                            bitmap.recycle()
+                        val lines: List<OcrLine>
+                        if (textLayer != null) {
+                            lines = textLayer.pages[position].lines
+                            if (lines.isEmpty()) emptyPages += 1
+                        } else {
+                            val bitmap = try {
+                                BitmapFactory.decodeFile(raster.imagePath)
+                            } catch (e: OutOfMemoryError) {
+                                null
+                            } ?: throw IOException(
+                                "Page ${raster.index} was too large to read on this phone. Close other apps, or pick a lower OCR quality (DPI) and import again.",
+                            )
+                            val ocr = try {
+                                ocrEngine.recognize(bitmap, raster.index)
+                            } finally {
+                                bitmap.recycle()
+                            }
+                            currentCoroutineContext().ensureActive()
+                            if (ocr.wasBlank) {
+                                blankPages += 1
+                            } else if (ocr.lines.isEmpty()) {
+                                emptyPages += 1
+                            }
+                            lines = ocr.lines
                         }
-                        currentCoroutineContext().ensureActive()
-                        if (ocr.wasBlank) {
-                            blankPages += 1
-                        } else if (ocr.lines.isEmpty()) {
-                            emptyPages += 1
-                        }
-                        totalLines += ocr.lines.size
+                        totalLines += lines.size
                         pages += PdfPage(
                             index = raster.index,
                             imagePath = raster.imagePath,
@@ -357,20 +375,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             heightPx = raster.heightPx,
                             widthPt = raster.widthPt,
                             heightPt = raster.heightPt,
-                            lines = ocr.lines,
+                            lines = lines,
                         )
                         updateProcessing(
                             ProgressInfo(
                                 stage = PipelineStage.OCR,
-                                title = "Reading text with OCR",
-                                detail = "Page ${position + 1} of ${rasters.size} read · $totalLines text lines",
+                                title = if (usingTextLayer) "Reading embedded text" else "Reading text with OCR",
+                                detail = if (usingTextLayer) {
+                                    "Page ${position + 1} of ${rasters.size} read from text layer · $totalLines text lines"
+                                } else {
+                                    "Page ${position + 1} of ${rasters.size} read · $totalLines text lines"
+                                },
                                 current = position + 1,
                                 total = rasters.size,
                             ),
                         )
                     }
-                    // OCR is finished. Release the recognizer and large page bitmaps
-                    // before the editor starts using memory again.
+                    // Release the recognizer and large page bitmaps before the editor starts using memory again.
                     runCatching { ocrEngine.close() }
                     runCatching { Runtime.getRuntime().gc() }
                     val draft = ProjectDraft(
@@ -380,17 +401,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         editorText = DocumentTextCodec.encode(pages),
                     )
                     draftStore.saveDraft(draft)
-                    ImportResult(pages, blankPages, emptyPages, totalLines)
+                    ImportResult(pages, blankPages, emptyPages, totalLines, usingTextLayer)
                 }
                 EditorSession.processingJob = null
                 val pages = result.pages
                 val text = DocumentTextCodec.encode(pages)
                 val notes = buildList {
                     if (result.blankPages > 0) add("${result.blankPages} blank")
-                    if (result.emptyPages > 0) add("${result.emptyPages} with no readable text")
+                    if (result.emptyPages > 0) {
+                        add(
+                            if (result.usedTextLayer) "${result.emptyPages} with no text"
+                            else "${result.emptyPages} with no readable text",
+                        )
+                    }
                 }
                 val suffix = if (notes.isEmpty()) "" else " (${notes.joinToString(", ")})"
                 val pageWord = if (pages.size == 1) "page" else "pages"
+                val readSummary = if (result.usedTextLayer) {
+                    "read from the PDF text layer. No OCR needed"
+                } else {
+                    "read on this device"
+                }
                 _uiState.update {
                     it.copy(
                         importing = false,
@@ -401,7 +432,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         draftRecovered = false,
                         canUndo = false,
                         canRedo = false,
-                        message = "Ready. ${pages.size} $pageWord read on this device$suffix.",
+                        message = "Ready. ${pages.size} $pageWord $readSummary$suffix.",
                         messageId = nextMessageId(),
                     )
                 }
