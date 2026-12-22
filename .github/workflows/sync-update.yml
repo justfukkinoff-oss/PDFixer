@@ -46,7 +46,7 @@ jobs:
             i=$((i + 1))
             ok=0
             for try in 1 2 3 4 5; do
-              if curl -fsSL --max-time 60 "$url" -o "/tmp/parts/part$i"; then
+              if curl -fsSL --max-time 60 "$url" -o "/tmp/parts/part$(printf '%02d' "$i")"; then
                 ok=1
                 break
               fi
