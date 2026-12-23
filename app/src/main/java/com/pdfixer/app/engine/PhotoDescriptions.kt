@@ -45,10 +45,11 @@ object PhotoDescriptions {
             texts = page.lines.map { it.text } + lines,
             pageIndex = page.index,
             idPrefix = "desc",
+            isRedactionMode = page.isRedactionMode,
         )
         return page.copy(
             lines = placed,
-            layoutFallback = true,
+            layoutFallback = if (page.isRedactionMode) page.layoutFallback else true,
         )
     }
 }

@@ -44,6 +44,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,8 +58,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -74,8 +75,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.roundToInt
-import com.pdfixer.app.domain.model.NormalizedBox
+import com.pdfixer.app.domain.model.NormalizedPoint
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.engine.BoxDragMode
@@ -164,7 +167,7 @@ fun BoxPreviewScreen(
                     )
                     Spacer(Modifier.width(7.dp))
                     Text(
-                        text = "Shaded boxes show where the text sits for search, highlight, and redaction. Pinch or use + and − to zoom. Tap a box to select it. Drag it up or down; boxes stay aligned to the page margins. Drag the corner dot to change its height.",
+                        text = "Shaded boxes show where the text sits for search, highlight, and redaction. Pinch or use + and − to zoom. Tap a box to select it. Drag a box to move it, or drag the corner dot to change its height. Rotated scans keep their tilt. Turn on Redaction mode to lock boxes to the scan.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -255,6 +258,7 @@ fun BoxPreviewScreen(
                             pageIndex = page.index,
                             lines = page.lines,
                             selectedLineId = selectedLineId,
+                            locked = page.isRedactionMode,
                             onSelect = { selectedLineId = it },
                             onDrag = { lineId, mode, dxNorm, dyNorm ->
                                 viewModel.dragLineBox(page.index, lineId, mode, dxNorm, dyNorm)
@@ -334,12 +338,40 @@ fun BoxPreviewScreen(
                         ) {
                             Icon(Icons.Rounded.KeyboardArrowRight, contentDescription = "Next page")
                         }
-                        TextButton(onClick = {
-                            selectedLineId = null
-                            viewModel.resetPageBoxes(page.index)
-                        }) {
+                        TextButton(
+                            onClick = {
+                                selectedLineId = null
+                                viewModel.resetPageBoxes(page.index)
+                            },
+                            enabled = !page.isRedactionMode,
+                        ) {
                             Text("Reset page")
                         }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Redaction mode",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                text = if (page.isRedactionMode) {
+                                    "Boxes are locked to the scan. Edits stay in the original box."
+                                } else {
+                                    "Lock every box to its scan position for redaction."
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Switch(
+                            checked = page.isRedactionMode,
+                            onCheckedChange = { viewModel.setPageRedactionMode(page.index, it) },
+                        )
                     }
                     Button(
                         onClick = onExport,
@@ -413,6 +445,7 @@ private fun BoxOverlay(
     pageIndex: Int,
     lines: List<OcrLine>,
     selectedLineId: String?,
+    locked: Boolean,
     onSelect: (String?) -> Unit,
     onDrag: (lineId: String, mode: BoxDragMode, dxNorm: Float, dyNorm: Float) -> Unit,
     onDragEnd: () -> Unit,
@@ -421,6 +454,7 @@ private fun BoxOverlay(
     val boxes = remember(lines) { lines.filter { it.text.isNotBlank() } }
     val boxesState = rememberUpdatedState(boxes)
     val selectionState = rememberUpdatedState(selectedLineId)
+    val lockedState = rememberUpdatedState(locked)
     val onSelectState = rememberUpdatedState(onSelect)
     val onDragState = rememberUpdatedState(onDrag)
     val onDragEndState = rememberUpdatedState(onDragEnd)
@@ -437,13 +471,14 @@ private fun BoxOverlay(
             .pointerInput(pageIndex) {
                 detectTapGestures { position ->
                     if (size.width <= 0 || size.height <= 0) return@detectTapGestures
-                    val nx = position.x / size.width
-                    val ny = position.y / size.height
-                    val marginX = tapMarginPx / size.width
-                    val marginY = tapMarginPx / size.height
-                    val list = boxesState.value
-                    val exact = list.lastOrNull { it.box.containsPoint(nx, ny) }
-                    val hit = exact ?: list.lastOrNull { it.box.nearPoint(nx, ny, marginX, marginY) }
+                    val hit = pickLine(
+                        lines = boxesState.value,
+                        px = position.x,
+                        py = position.y,
+                        width = size.width.toFloat(),
+                        height = size.height.toFloat(),
+                        marginPx = tapMarginPx,
+                    )
                     onSelectState.value(hit?.id)
                 }
             }
@@ -451,28 +486,33 @@ private fun BoxOverlay(
                 detectDragGestures(
                     onDragStart = { start ->
                         if (size.width <= 0 || size.height <= 0) return@detectDragGestures
+                        if (lockedState.value) {
+                            dragLineId = null
+                            return@detectDragGestures
+                        }
                         val width = size.width.toFloat()
                         val height = size.height.toFloat()
-                        val nx = start.x / width
-                        val ny = start.y / height
                         val list = boxesState.value
                         val selected = list.firstOrNull { it.id == selectionState.value }
                         val touchSelected = selected != null &&
-                            selected.box.nearPoint(nx, ny, tapMarginPx / width, tapMarginPx / height)
+                            distanceToPolygonPx(cornersOf(selected), start.x, start.y, width, height) <= tapMarginPx
                         if (selected != null && touchSelected) {
                             dragLineId = selected.id
-                            dragMode = if (selected.box.nearCorner(start.x, start.y, width, height, handleRadiusPx)) {
+                            dragMode = if (nearBottomRightCorner(cornersOf(selected), start.x, start.y, width, height, handleRadiusPx)) {
                                 BoxDragMode.RESIZE
                             } else {
                                 BoxDragMode.MOVE
                             }
                         } else {
-                            val hit = list.lastOrNull { it.box.containsPoint(nx, ny) }
-                                ?: list.lastOrNull { it.box.nearPoint(nx, ny, tapMarginPx / width, tapMarginPx / height) }
+                            val hit = pickLine(list, start.x, start.y, width, height, tapMarginPx)
                             if (hit != null) {
                                 onSelectState.value(hit.id)
                                 dragLineId = hit.id
-                                dragMode = BoxDragMode.MOVE
+                                dragMode = if (nearBottomRightCorner(cornersOf(hit), start.x, start.y, width, height, handleRadiusPx)) {
+                                    BoxDragMode.RESIZE
+                                } else {
+                                    BoxDragMode.MOVE
+                                }
                             } else {
                                 dragLineId = null
                             }
@@ -481,6 +521,7 @@ private fun BoxOverlay(
                     onDrag = { change, dragAmount ->
                         change.consume()
                         val id = dragLineState.value ?: return@detectDragGestures
+                        if (lockedState.value) return@detectDragGestures
                         if (size.width <= 0 || size.height <= 0) return@detectDragGestures
                         onDragState.value(
                             id,
@@ -502,26 +543,29 @@ private fun BoxOverlay(
     ) {
         Canvas(modifier = Modifier.matchParentSize()) {
             for (line in boxes) {
-                val box = line.box
-                val left = box.left * size.width
-                val top = box.top * size.height
-                val width = (box.right - box.left) * size.width
-                val height = (box.bottom - box.top) * size.height
-                if (width <= 0f || height <= 0f) continue
+                val pts = cornersOf(line)
+                if (abs(polygonAreaPx(pts, size.width, size.height)) <= 0.5f) continue
+                val path = Path().apply {
+                    val first = Offset(pts[0].x * size.width, pts[0].y * size.height)
+                    moveTo(first.x, first.y)
+                    for (index in 1 until pts.size) {
+                        val point = Offset(pts[index].x * size.width, pts[index].y * size.height)
+                        lineTo(point.x, point.y)
+                    }
+                    close()
+                }
                 val selected = line.id == selectedLineId
-                drawRect(
+                drawPath(
+                    path = path,
                     color = primary.copy(alpha = if (selected) 0.30f else 0.10f),
-                    topLeft = Offset(left, top),
-                    size = Size(width, height),
                 )
-                drawRect(
+                drawPath(
+                    path = path,
                     color = primary.copy(alpha = if (selected) 1f else 0.55f),
-                    topLeft = Offset(left, top),
-                    size = Size(width, height),
                     style = Stroke(width = if (selected) 2.5.dp.toPx() else 1.2.dp.toPx()),
                 )
                 if (selected) {
-                    val corner = Offset(left + width, top + height)
+                    val corner = Offset(pts[2].x * size.width, pts[2].y * size.height)
                     drawCircle(color = primary, radius = 8.dp.toPx(), center = corner)
                     drawCircle(color = Color.White, radius = 3.5.dp.toPx(), center = corner)
                 }
@@ -530,14 +574,115 @@ private fun BoxOverlay(
     }
 }
 
-private fun NormalizedBox.containsPoint(x: Float, y: Float): Boolean =
-    x >= left && x <= right && y >= top && y <= bottom
+/** Four corners of a line box in screen order: top-left, top-right, bottom-right, bottom-left. */
+private fun cornersOf(line: OcrLine): List<NormalizedPoint> {
+    line.quad?.let { return it.points() }
+    val box = line.box
+    return listOf(
+        NormalizedPoint(box.left, box.top),
+        NormalizedPoint(box.right, box.top),
+        NormalizedPoint(box.right, box.bottom),
+        NormalizedPoint(box.left, box.bottom),
+    )
+}
 
-private fun NormalizedBox.nearPoint(x: Float, y: Float, marginX: Float, marginY: Float): Boolean =
-    x >= left - marginX && x <= right + marginX && y >= top - marginY && y <= bottom + marginY
+/** Picks the smallest box under the touch, or the nearest one within [marginPx]. */
+private fun pickLine(
+    lines: List<OcrLine>,
+    px: Float,
+    py: Float,
+    width: Float,
+    height: Float,
+    marginPx: Float,
+): OcrLine? {
+    var exact: OcrLine? = null
+    var exactArea = Float.MAX_VALUE
+    var nearest: OcrLine? = null
+    var nearestDistance = Float.MAX_VALUE
+    for (line in lines) {
+        val pts = cornersOf(line)
+        val area = abs(polygonAreaPx(pts, width, height))
+        if (area <= 0.5f) continue
+        if (polygonContainsPx(pts, px, py, width, height)) {
+            if (area < exactArea) {
+                exactArea = area
+                exact = line
+            }
+            continue
+        }
+        val distance = distanceToPolygonPx(pts, px, py, width, height)
+        if (distance <= marginPx && distance < nearestDistance) {
+            nearestDistance = distance
+            nearest = line
+        }
+    }
+    return exact ?: nearest
+}
 
-private fun NormalizedBox.nearCorner(px: Float, py: Float, width: Float, height: Float, radius: Float): Boolean {
-    val dx = px - right * width
-    val dy = py - bottom * height
+private fun polygonContainsPx(pts: List<NormalizedPoint>, px: Float, py: Float, width: Float, height: Float): Boolean {
+    var sign = 0
+    for (index in pts.indices) {
+        val a = pts[index]
+        val b = pts[(index + 1) % pts.size]
+        val ax = a.x * width
+        val ay = a.y * height
+        val bx = b.x * width
+        val by = b.y * height
+        val cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+        if (abs(cross) < 0.0001f) continue
+        val current = if (cross > 0f) 1 else -1
+        if (sign == 0) sign = current else if (sign != current) return false
+    }
+    return sign != 0
+}
+
+private fun polygonAreaPx(pts: List<NormalizedPoint>, width: Float, height: Float): Float {
+    var sum = 0f
+    for (index in pts.indices) {
+        val a = pts[index]
+        val b = pts[(index + 1) % pts.size]
+        sum += (a.x * width) * (b.y * height) - (b.x * width) * (a.y * height)
+    }
+    return sum / 2f
+}
+
+private fun distanceToPolygonPx(pts: List<NormalizedPoint>, px: Float, py: Float, width: Float, height: Float): Float {
+    var best = Float.MAX_VALUE
+    for (index in pts.indices) {
+        val a = pts[index]
+        val b = pts[(index + 1) % pts.size]
+        val distance = distanceToSegmentPx(
+            px = px,
+            py = py,
+            ax = a.x * width,
+            ay = a.y * height,
+            bx = b.x * width,
+            by = b.y * height,
+        )
+        if (distance < best) best = distance
+    }
+    return best
+}
+
+private fun distanceToSegmentPx(px: Float, py: Float, ax: Float, ay: Float, bx: Float, by: Float): Float {
+    val dx = bx - ax
+    val dy = by - ay
+    val lengthSquared = dx * dx + dy * dy
+    if (lengthSquared <= 0.0001f) return hypot(px - ax, py - ay)
+    val t = (((px - ax) * dx + (py - ay) * dy) / lengthSquared).coerceIn(0f, 1f)
+    return hypot(px - (ax + t * dx), py - (ay + t * dy))
+}
+
+private fun nearBottomRightCorner(
+    pts: List<NormalizedPoint>,
+    px: Float,
+    py: Float,
+    width: Float,
+    height: Float,
+    radius: Float,
+): Boolean {
+    val corner = pts[2]
+    val dx = px - corner.x * width
+    val dy = py - corner.y * height
     return dx * dx + dy * dy <= radius * radius
 }

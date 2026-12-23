@@ -84,7 +84,13 @@ object FindReplaceEngine {
             if (after == before) return@map page
             replacements += matches
             changedPages += 1
-            val (lines, fallback) = CleanupEngine.remapLines(page.index, page.lines, after, page.layoutFallback)
+            val (lines, fallback) = CleanupEngine.remapLines(
+                page.index,
+                page.lines,
+                after,
+                page.layoutFallback,
+                page.isRedactionMode,
+            )
             page.copy(lines = lines, layoutFallback = fallback)
         }
         return FindReplaceOutcome(out, changedPages, replacements)
@@ -111,7 +117,13 @@ object FindReplaceEngine {
             if (after == before) return@map page
             replacements += matches
             changedPages += 1
-            val (lines, fallback) = CleanupEngine.remapLines(page.index, page.lines, after, page.layoutFallback)
+            val (lines, fallback) = CleanupEngine.remapLines(
+                page.index,
+                page.lines,
+                after,
+                page.layoutFallback,
+                page.isRedactionMode,
+            )
             page.copy(lines = lines, layoutFallback = fallback)
         }
         return FindReplaceOutcome(out, changedPages, replacements)

@@ -1,5 +1,6 @@
 package com.pdfixer.app.engine
 
+import com.pdfixer.app.domain.model.CoordinateMapper
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.PendingPreview
 import com.pdfixer.app.domain.model.PagePreview
@@ -144,22 +145,36 @@ object SearchablePdfWriter {
 
         ascii("BT\n/F1 1 Tf\n3 Tr\n")
         for (piece in pieces) {
-            val boxWidth = max(1f, piece.right - piece.left)
-            val boxHeight = max(1f, piece.top - piece.bottom)
-            val fontSize = max(1.5f, boxHeight * 0.82f)
-            // Measure the word only, so a space added for text extraction never
-            // shrinks the word inside its search box.
-            val naturalWidth = PdfFontMetrics.measure(piece.text, fontSize)
-            if (naturalWidth <= 0.01f) continue
-            val horizontal = (boxWidth / naturalWidth).coerceIn(0.05f, 1.6f)
-            val a = fontSize * horizontal
-            val d = fontSize
-            val x = piece.left
-            // Put the baseline just above the box bottom so descenders stay inside.
-            val y = piece.bottom + boxHeight * 0.10f
-            ascii("${format(a)} 0 0 ${format(d)} ${format(x)} ${format(y)} Tm\n")
-            ascii("(")
             val shown = if (piece.trailingSpace) "${piece.text} " else piece.text
+            val quad = piece.quad
+            if (quad != null) {
+                // Rotated scan anchor: full six-element Tm. The baseline follows
+                // the top edge, and the horizontal scale squeezes or stretches
+                // the text to fit the original physical width.
+                val advance = PdfFontMetrics.measure(piece.text, 1f)
+                val placement = CoordinateMapper.textMatrixForPdfQuad(quad, advance) ?: continue
+                val m = placement.matrix
+                ascii(
+                    "${format(m.a)} ${format(m.b)} ${format(m.c)} ${format(m.d)} " +
+                        "${format(m.e)} ${format(m.f)} Tm\n",
+                )
+            } else {
+                val boxWidth = max(1f, piece.right - piece.left)
+                val boxHeight = max(1f, piece.top - piece.bottom)
+                val fontSize = max(1.5f, boxHeight * 0.82f)
+                // Measure the word only, so a space added for text extraction never
+                // shrinks the word inside its search box.
+                val naturalWidth = PdfFontMetrics.measure(piece.text, fontSize)
+                if (naturalWidth <= 0.01f) continue
+                val horizontal = (boxWidth / naturalWidth).coerceIn(0.05f, 1.6f)
+                val a = fontSize * horizontal
+                val d = fontSize
+                val x = piece.left
+                // Put the baseline just above the box bottom so descenders stay inside.
+                val y = piece.bottom + boxHeight * 0.10f
+                ascii("${format(a)} 0 0 ${format(d)} ${format(x)} ${format(y)} Tm\n")
+            }
+            ascii("(")
             out.write(encodeForPdf(shown))
             ascii(") Tj\n")
         }

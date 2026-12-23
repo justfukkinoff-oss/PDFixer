@@ -1,9 +1,14 @@
 package com.pdfixer.app.engine
 
 import com.pdfixer.app.domain.model.NormalizedBox
+import com.pdfixer.app.domain.model.NormalizedPoint
+import com.pdfixer.app.domain.model.NormalizedQuad
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.OcrWord
+import com.pdfixer.app.domain.model.PdfPage
+import com.pdfixer.app.domain.model.normalizedQuadFromPoints
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
@@ -164,32 +169,35 @@ object LineLayout {
                             boxes[start + k] = boxAt(center - boxHeight / 2f, boxHeight, band.left, band.right)
                         }
                     } else {
-                        // Boxes overlap or touch: fall back to an even spread between them.
-                        val topEdge = max(prevBox.bottom, gapTop)
-                        val bottomEdge = max(topEdge + height * 0.5f, nextBox.top)
-                        for (k in 0 until count) {
-                            val center = topEdge + (bottomEdge - topEdge) * (k + 1).toFloat() / (count + 1).toFloat()
-                            boxes[start + k] = boxAt(center - height / 2f, height, band.left, band.right)
-                        }
-                    }
-                }
-                prevBox != null -> {
-                    val ceiling = 0.985f - height
-                    val step = minOf(
-                        height * 1.25f,
-                        ((ceiling - prevBox.bottom) / count).coerceAtLeast(0.002f),
-                    )
-                    for (k in 0 until count) {
-                        boxes[start + k] = boxAt(prevBox.bottom + step * (k + 1), height, band.left, band.right)
+                        // No room between the anchors. Spread the whole page evenly
+                        // instead of stacking boxes on top of each other.
+                        return autoPlacedBoxes(oldLines, m)
                     }
                 }
                 nextBox != null -> {
-                    val step = minOf(
-                        height * 1.25f,
-                        ((nextBox.top - 0.015f) / (count + 1)).coerceAtLeast(0.002f),
-                    )
+                    // New lines before the first matched line. They must fit in the
+                    // space above it with no overlap. If they do not fit, never
+                    // squeeze them into the top margin: spread the page again.
+                    val topLimit = band.top
+                    val bottomLimit = nextBox.top - ANCHOR_GAP
+                    val available = bottomLimit - topLimit
+                    val needed = height * count + height * 0.1f * (count - 1)
+                    if (available < needed) return autoPlacedBoxes(oldLines, m)
+                    val step = if (count <= 1) 0f else min(height * 1.25f, (available - height) / (count - 1))
                     for (k in 0 until count) {
-                        val top = nextBox.top - height - step * (count - k)
+                        val top = bottomLimit - height - step * (count - 1 - k)
+                        boxes[start + k] = boxAt(top, height, band.left, band.right)
+                    }
+                }
+                prevBox != null -> {
+                    // New lines after the last matched line. They must fit below it.
+                    val topLimit = prevBox.bottom + ANCHOR_GAP
+                    val available = 0.985f - topLimit
+                    val needed = height * count + height * 0.1f * (count - 1)
+                    if (available < needed) return autoPlacedBoxes(oldLines, m)
+                    val step = if (count <= 1) 0f else min(height * 1.25f, (available - height) / (count - 1))
+                    for (k in 0 until count) {
+                        val top = topLimit + step * k
                         boxes[start + k] = boxAt(top, height, band.left, band.right)
                     }
                 }
@@ -200,28 +208,95 @@ object LineLayout {
         return boxes.map { it?.clamped() ?: bandOf(oldLines).let { NormalizedBox(it.left, it.top, it.right, it.top + it.medianHeight) } }
     }
 
-    /** Keeps old boxes and word boxes for matching lines; used for normal text edits. */
+    /**
+     * Keeps old boxes and word boxes for matching lines; used for normal edits.
+     *
+     * With [isRedactionMode] true, boxes never move: line [index] stays bound to
+     * old line [index] (extra lines reuse the last old anchor). This keeps every
+     * edited string inside its original physical box.
+     */
     fun autoPlaced(
         oldLines: List<OcrLine>,
         texts: List<String>,
         pageIndex: Int,
         idPrefix: String,
+        isRedactionMode: Boolean = false,
     ): List<OcrLine> {
+        if (isRedactionMode) {
+            val fallback = oldLines.firstOrNull { it.box.isUsable() }?.box ?: syntheticBox()
+            return texts.mapIndexed { index, text ->
+                val anchor = oldLines.getOrNull(index) ?: oldLines.lastOrNull()
+                val anchorBox = anchor?.box?.takeIf { it.isUsable() } ?: fallback
+                OcrLine(
+                    id = "p$pageIndex-$idPrefix-$index",
+                    text = text,
+                    box = anchorBox,
+                    words = anchor?.words.orEmpty(),
+                    cornerPoints = anchor?.cornerPoints.orEmpty(),
+                )
+            }
+        }
         val boxes = alignBoxes(oldLines, texts)
-        val oldByText = oldLines.groupBy { normalize(it.text) }
         return texts.mapIndexed { index, text ->
             val box = boxes[index]
-            val keptWords = oldByText[normalize(text)]
-                ?.firstOrNull { it.box == box }
-                ?.words
-                .orEmpty()
+            val anchor = oldLines.firstOrNull { sameBox(it.box, box) }
             OcrLine(
                 id = "p$pageIndex-$idPrefix-$index",
                 text = text,
                 box = box,
-                words = keptWords,
+                words = anchor?.words.orEmpty(),
+                cornerPoints = anchor?.cornerPoints.orEmpty(),
             )
         }
+    }
+
+    private fun sameBox(a: NormalizedBox, b: NormalizedBox): Boolean =
+        abs(a.left - b.left) < 0.00002f &&
+            abs(a.top - b.top) < 0.00002f &&
+            abs(a.right - b.right) < 0.00002f &&
+            abs(a.bottom - b.bottom) < 0.00002f
+
+    /**
+     * True when many line boxes overlap each other heavily. This is the shape
+     * of a broken auto-layout that squeezed edited lines into the top margin.
+     */
+    fun looksPiled(lines: List<OcrLine>): Boolean {
+        val usable = lines.filter { it.text.isNotBlank() && it.box.isUsable() }
+        if (usable.size < 5) return false
+        var piled = 0
+        for (i in usable.indices) {
+            var siblings = 0
+            for (j in usable.indices) {
+                if (i == j) continue
+                if (overlapFraction(usable[i].box, usable[j].box) > 0.6f) siblings += 1
+            }
+            if (siblings >= 2) piled += 1
+        }
+        return piled >= 5 && piled * 2 >= usable.size
+    }
+
+    /** Gives piled boxes an even spread again, keeping the text order. */
+    fun repairPiledBoxes(page: PdfPage): PdfPage {
+        if (!looksPiled(page.lines)) return page
+        val boxes = autoPlacedBoxes(page.lines, page.lines.size)
+        val fixed = page.lines.mapIndexed { index, line ->
+            OcrLine(
+                id = line.id,
+                text = line.text,
+                box = boxes.getOrElse(index) { line.box },
+                words = emptyList(),
+                cornerPoints = emptyList(),
+            )
+        }
+        return page.copy(lines = fixed, layoutFallback = false)
+    }
+
+    private fun overlapFraction(a: NormalizedBox, b: NormalizedBox): Float {
+        val width = min(a.right, b.right) - max(a.left, b.left)
+        val height = min(a.bottom, b.bottom) - max(a.top, b.top)
+        if (width <= 0f || height <= 0f) return 0f
+        val area = max(0.000001f, a.width * a.height)
+        return (width * height) / area
     }
 
     /** Spreads every line evenly over the page text area again, ignoring old boxes. */
@@ -246,6 +321,8 @@ object LineLayout {
         val top = rawTop.coerceIn(0f, max(0f, 1f - height))
         return NormalizedBox(left, top, right, (top + height).coerceAtMost(1f))
     }
+
+    private const val ANCHOR_GAP = 0.003f
 
     private fun normalize(text: String): String =
         text.trim().lowercase().replace(Regex("\\s+"), " ")
@@ -335,6 +412,149 @@ object BoxEditor {
         val top = box.top.coerceIn(0f, max(0f, 1f - MIN_HEIGHT))
         val bottom = (box.bottom + dy).coerceIn(top + MIN_HEIGHT, 1f)
         return NormalizedBox(left, top, right, bottom)
+    }
+
+    /**
+     * Moves a rotated line quad by a normalized offset. The tilt and size stay
+     * the same, and the quad stays inside the page.
+     */
+    fun moveLine(line: OcrLine, dx: Float, dy: Float): OcrLine {
+        val quad = line.quad ?: return line
+        val pts = quad.points()
+        val minX = pts.minOf { it.x }
+        val maxX = pts.maxOf { it.x }
+        val minY = pts.minOf { it.y }
+        val maxY = pts.maxOf { it.y }
+        val allowLeft = -minX
+        val allowRight = 1f - maxX
+        val allowTop = -minY
+        val allowBottom = 1f - maxY
+        val shiftX = if (allowLeft <= allowRight) dx.coerceIn(allowLeft, allowRight) else dx
+        val shiftY = if (allowTop <= allowBottom) dy.coerceIn(allowTop, allowBottom) else dy
+        if (shiftX == 0f && shiftY == 0f) return line
+        val moved = NormalizedQuad(
+            topLeft = NormalizedPoint(quad.topLeft.x + shiftX, quad.topLeft.y + shiftY),
+            topRight = NormalizedPoint(quad.topRight.x + shiftX, quad.topRight.y + shiftY),
+            bottomRight = NormalizedPoint(quad.bottomRight.x + shiftX, quad.bottomRight.y + shiftY),
+            bottomLeft = NormalizedPoint(quad.bottomLeft.x + shiftX, quad.bottomLeft.y + shiftY),
+        )
+        if (!moved.isUsable()) return line
+        return line.copy(
+            box = moved.boundingBox,
+            cornerPoints = moved.points(),
+            words = transformWordsBetweenQuads(line.words.orEmpty(), quad, moved),
+        )
+    }
+
+    /**
+     * Changes the height of a rotated line quad along its own down direction,
+     * keeping the top edge fixed. The drag uses the vertical page delta [dy].
+     */
+    fun resizeLine(line: OcrLine, dy: Float): OcrLine {
+        val quad = line.quad ?: return line
+        val topX = quad.topRight.x - quad.topLeft.x
+        val topY = quad.topRight.y - quad.topLeft.y
+        val width = hypot(topX, topY)
+        if (!(width > 0.0001f)) return line
+        val ux = topX / width
+        val uy = topY / width
+        // Down direction: the image-space normal that points into the box.
+        val vx = -uy
+        val vy = ux
+        val leftHeight = (quad.bottomLeft.x - quad.topLeft.x) * vx + (quad.bottomLeft.y - quad.topLeft.y) * vy
+        val rightHeight = (quad.bottomRight.x - quad.topRight.x) * vx + (quad.bottomRight.y - quad.topRight.y) * vy
+        val currentHeight = (leftHeight + rightHeight) / 2f
+        if (!(currentHeight > 0.0001f)) return line
+        val delta = if (abs(vy) > 0.15f) dy / vy else dy
+        val maxHeight = min(
+            maxTravelInsidePage(quad.topLeft.x, quad.topLeft.y, vx, vy),
+            maxTravelInsidePage(quad.topRight.x, quad.topRight.y, vx, vy),
+        )
+        val limit = max(MIN_HEIGHT, maxHeight)
+        val newHeight = (currentHeight + delta).coerceIn(MIN_HEIGHT, limit)
+        if (abs(newHeight - currentHeight) < 0.000001f) return line
+        val resized = NormalizedQuad(
+            topLeft = quad.topLeft,
+            topRight = quad.topRight,
+            bottomRight = NormalizedPoint(quad.topRight.x + vx * newHeight, quad.topRight.y + vy * newHeight),
+            bottomLeft = NormalizedPoint(quad.topLeft.x + vx * newHeight, quad.topLeft.y + vy * newHeight),
+        )
+        if (!resized.isUsable()) return line
+        return line.copy(
+            box = resized.boundingBox,
+            cornerPoints = resized.points(),
+            words = transformWordsBetweenQuads(line.words.orEmpty(), quad, resized),
+        )
+    }
+
+    private fun maxTravelInsidePage(x: Float, y: Float, vx: Float, vy: Float): Float {
+        var limit = Float.MAX_VALUE
+        if (vx > 0.00001f) limit = min(limit, (1f - x) / vx)
+        else if (vx < -0.00001f) limit = min(limit, (0f - x) / vx)
+        if (vy > 0.00001f) limit = min(limit, (1f - y) / vy)
+        else if (vy < -0.00001f) limit = min(limit, (0f - y) / vy)
+        return max(0f, limit)
+    }
+
+    /**
+     * Maps word boxes and word corners from one line quad to another with the
+     * same affine transform (move, height change, or both), so search hits stay
+     * on the words after a rotated box is dragged.
+     */
+    fun transformWordsBetweenQuads(
+        words: List<OcrWord>,
+        oldQuad: NormalizedQuad,
+        newQuad: NormalizedQuad,
+    ): List<OcrWord> {
+        if (words.isEmpty()) return emptyList()
+        val oldUX = oldQuad.topRight.x - oldQuad.topLeft.x
+        val oldUY = oldQuad.topRight.y - oldQuad.topLeft.y
+        val oldVX = oldQuad.bottomLeft.x - oldQuad.topLeft.x
+        val oldVY = oldQuad.bottomLeft.y - oldQuad.topLeft.y
+        val oldW = hypot(oldUX, oldUY)
+        val oldH = hypot(oldVX, oldVY)
+        if (!(oldW > 0.0001f) || !(oldH > 0.0001f)) return emptyList()
+        val newUX = newQuad.topRight.x - newQuad.topLeft.x
+        val newUY = newQuad.topRight.y - newQuad.topLeft.y
+        val newVX = newQuad.bottomLeft.x - newQuad.topLeft.x
+        val newVY = newQuad.bottomLeft.y - newQuad.topLeft.y
+
+        fun mapPoint(point: NormalizedPoint): NormalizedPoint {
+            val rx = point.x - oldQuad.topLeft.x
+            val ry = point.y - oldQuad.topLeft.y
+            val along = (rx * oldUX + ry * oldUY) / (oldW * oldW)
+            val down = (rx * oldVX + ry * oldVY) / (oldH * oldH)
+            return NormalizedPoint(
+                (newQuad.topLeft.x + newUX * along + newVX * down).coerceIn(0f, 1f),
+                (newQuad.topLeft.y + newUY * along + newVY * down).coerceIn(0f, 1f),
+            )
+        }
+
+        val mapped = words.map { word ->
+            val source = word.quad?.points() ?: run {
+                val box = word.box
+                listOf(
+                    NormalizedPoint(box.left, box.top),
+                    NormalizedPoint(box.right, box.top),
+                    NormalizedPoint(box.right, box.bottom),
+                    NormalizedPoint(box.left, box.bottom),
+                )
+            }
+            val corners = source.map(::mapPoint)
+            val quad = normalizedQuadFromPoints(corners)
+            val box = quad?.boundingBox ?: run {
+                val xs = corners.map { it.x }
+                val ys = corners.map { it.y }
+                NormalizedBox(xs.min(), ys.min(), xs.max(), ys.max()).clamped()
+            }
+            if (!box.isUsable()) return emptyList()
+            OcrWord(
+                text = word.text,
+                box = box,
+                cornerPoints = if (quad != null) quad.points() else emptyList(),
+            )
+        }
+        return if (mapped.all { it.box.isUsable() }) mapped else emptyList()
     }
 
     /**

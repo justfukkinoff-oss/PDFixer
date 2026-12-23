@@ -157,6 +157,8 @@ object CleanupEngine {
     }
 
     private fun joinHyphenatedLines(page: PdfPage): LineTransformResult {
+        // Redaction mode never merges lines, because a merge changes the box.
+        if (page.isRedactionMode) return mapEachLine(page) { it.replace("\u00AD", "") }
         val source = page.lines
         val out = ArrayList<OcrLine>(source.size)
         var changed = 0
@@ -256,7 +258,7 @@ object CleanupEngine {
                 if (after == before) continue
                 replacements += count
                 changed = true
-                val remapped = remapLines(page.index, lines, after, fallback)
+                val remapped = remapLines(page.index, lines, after, fallback, page.isRedactionMode)
                 lines = remapped.first
                 fallback = remapped.second
             } else {
@@ -287,11 +289,17 @@ object CleanupEngine {
         oldLines: List<OcrLine>,
         newText: String,
         alreadyFallback: Boolean,
+        isRedactionMode: Boolean = false,
     ): Pair<List<OcrLine>, Boolean> {
         val normalized = newText.replace("\r\n", "\n").replace('\r', '\n')
         val parts = if (normalized.isEmpty()) emptyList() else normalized.split("\n")
         if (parts.size == oldLines.size) {
             return oldLines.mapIndexed { i, old -> old.copy(text = parts[i]) } to alreadyFallback
+        }
+        if (isRedactionMode) {
+            // Strict anchoring: keep the original boxes, no single-column fallback.
+            val anchored = LineLayout.autoPlaced(oldLines, parts, pageIndex, "auto", isRedactionMode = true)
+            return anchored to alreadyFallback
         }
         val newLines = LineLayout.autoPlaced(oldLines, parts, pageIndex, "auto")
         return newLines to true
@@ -315,6 +323,16 @@ object CleanupEngine {
             return page.copy(
                 lines = page.lines.mapIndexed { i, old -> old.copy(text = parts[i]) },
             )
+        }
+        if (page.isRedactionMode) {
+            val anchored = LineLayout.autoPlaced(
+                oldLines = page.lines,
+                texts = parts,
+                pageIndex = page.index,
+                idPrefix = "clean",
+                isRedactionMode = true,
+            )
+            return page.copy(lines = anchored)
         }
         return page.copy(
             lines = LineLayout.autoPlaced(page.lines, parts, page.index, "clean"),

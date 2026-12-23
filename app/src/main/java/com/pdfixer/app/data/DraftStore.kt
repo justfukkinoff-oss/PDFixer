@@ -4,8 +4,10 @@ import android.content.Context
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.stream.JsonWriter
+import com.pdfixer.app.domain.model.NormalizedPoint
 import com.pdfixer.app.domain.model.OcrWord
 import com.pdfixer.app.domain.model.ProjectDraft
+import com.pdfixer.app.domain.model.normalizedQuadFromPoints
 import com.pdfixer.app.domain.model.RulesFile
 import com.pdfixer.app.domain.model.SavedRule
 import java.io.File
@@ -73,14 +75,27 @@ class DraftStore(context: Context) {
         return draft.withSafeWords()
     }
 
-    /** Drafts saved before word boxes existed have no words field; treat it as empty. */
+    /**
+     * Drafts saved before word boxes or corner points existed have no such
+     * fields. Gson sets missing lists to null, so fill them with safe values.
+     */
     private fun ProjectDraft.withSafeWords(): ProjectDraft = copy(
         pages = pages.map { page ->
             page.copy(
                 lines = page.lines.map { line ->
                     @Suppress("USELESS_CAST")
-                    val words = (line.words as List<OcrWord>?) ?: emptyList()
-                    line.copy(words = words)
+                    val rawWords = (line.words as List<OcrWord>?) ?: emptyList()
+                    val words = rawWords.map { word ->
+                        @Suppress("USELESS_CAST")
+                        val wordCorners = (word.cornerPoints as List<NormalizedPoint>?) ?: emptyList()
+                        word.copy(cornerPoints = normalizedQuadFromPoints(wordCorners)?.points().orEmpty())
+                    }
+                    @Suppress("USELESS_CAST")
+                    val lineCorners = (line.cornerPoints as List<NormalizedPoint>?) ?: emptyList()
+                    line.copy(
+                        words = words,
+                        cornerPoints = normalizedQuadFromPoints(lineCorners)?.points().orEmpty(),
+                    )
                 },
             )
         },

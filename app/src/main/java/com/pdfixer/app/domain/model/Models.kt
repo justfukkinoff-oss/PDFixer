@@ -1,5 +1,8 @@
 package com.pdfixer.app.domain.model
 
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -40,11 +43,68 @@ data class NormalizedBox(
     )
 }
 
-/** One OCR word with its own page box, so PDF search hits land on the right word. */
+/** A point in page-normalized coordinates (0..1), measured from the top-left. */
+data class NormalizedPoint(val x: Float, val y: Float)
+
+/**
+ * Four corners of a text box in page-normalized coordinates, clockwise from the
+ * top-left corner: top-left, top-right, bottom-right, bottom-left. On a skewed
+ * scan the top edge tilts and [rotationRadians] reports the tilt.
+ */
+data class NormalizedQuad(
+    val topLeft: NormalizedPoint,
+    val topRight: NormalizedPoint,
+    val bottomRight: NormalizedPoint,
+    val bottomLeft: NormalizedPoint,
+) {
+    fun points(): List<NormalizedPoint> = listOf(topLeft, topRight, bottomRight, bottomLeft)
+
+    /** Tilt of the top edge in radians. Positive means the line goes down to the right. */
+    val rotationRadians: Float
+        get() = atan2(topRight.y - topLeft.y, topRight.x - topLeft.x)
+
+    val rotationDegrees: Float
+        get() = Math.toDegrees(rotationRadians.toDouble()).toFloat()
+
+    val boundingBox: NormalizedBox
+        get() {
+            val xs = points().map { it.x }
+            val ys = points().map { it.y }
+            return NormalizedBox(xs.min(), ys.min(), xs.max(), ys.max())
+        }
+
+    fun isUsable(): Boolean {
+        val pts = points()
+        if (pts.any { !it.x.isFinite() || !it.y.isFinite() }) return false
+        if (pts.any { it.x < -0.25f || it.x > 1.25f || it.y < -0.25f || it.y > 1.25f }) return false
+        val area = abs(polygonArea(pts))
+        if (area < 0.000001f) return false
+        return isConvex(pts)
+    }
+
+    /** True when a normalized point is inside this convex quad. */
+    fun contains(x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        return isConvex(points()) && NormalizedQuadContainsCheck.contains(points(), x, y)
+    }
+}
+
+/** One OCR word (ML Kit element) with its own page box and optional corners. */
 data class OcrWord(
     val text: String,
     val box: NormalizedBox,
-)
+    /** Four corners from OCR, clockwise from top-left. Empty when only [box] is known. */
+    val cornerPoints: List<NormalizedPoint> = emptyList(),
+) {
+    val quad: NormalizedQuad? get() = normalizedQuadFromPoints(cornerPoints)
+
+    /** True when OCR gave four usable corners for this word. */
+    val hasCorners: Boolean get() = quad != null
+
+    val rotationRadians: Float get() = quad?.rotationRadians ?: 0f
+
+    val rotationDegrees: Float get() = quad?.rotationDegrees ?: 0f
+}
 
 /** One OCR text line. [box] maps the line back to the page image. */
 data class OcrLine(
@@ -53,7 +113,80 @@ data class OcrLine(
     val box: NormalizedBox,
     /** Word boxes from OCR. Empty when the page has no word-level boxes. */
     val words: List<OcrWord> = emptyList(),
-)
+    /** Four corners from OCR, clockwise from top-left. Empty when only [box] is known. */
+    val cornerPoints: List<NormalizedPoint> = emptyList(),
+) {
+    val quad: NormalizedQuad? get() = normalizedQuadFromPoints(cornerPoints)
+
+    /** True when OCR gave four usable corners for this line. */
+    val hasCorners: Boolean get() = quad != null
+
+    val rotationRadians: Float get() = quad?.rotationRadians ?: 0f
+
+    val rotationDegrees: Float get() = quad?.rotationDegrees ?: 0f
+
+    /** Quad for layout: OCR corners when usable, else the axis-aligned [box]. */
+    fun anchorQuad(): NormalizedQuad? = quad ?: normalizedQuadFromBox(box)
+}
+
+/** Returns a usable quad for exactly four corner points, or null. */
+fun normalizedQuadFromPoints(points: List<NormalizedPoint>?): NormalizedQuad? {
+    if (points == null || points.size != 4) return null
+    val quad = NormalizedQuad(points[0], points[1], points[2], points[3])
+    return quad.takeIf { it.isUsable() }
+}
+
+/** Builds an axis-aligned quad from [box], or null when the box is unusable. */
+fun normalizedQuadFromBox(box: NormalizedBox): NormalizedQuad? {
+    if (!box.isUsable()) return null
+    return NormalizedQuad(
+        topLeft = NormalizedPoint(box.left, box.top),
+        topRight = NormalizedPoint(box.right, box.top),
+        bottomRight = NormalizedPoint(box.right, box.bottom),
+        bottomLeft = NormalizedPoint(box.left, box.bottom),
+    )
+}
+
+private fun polygonArea(pts: List<NormalizedPoint>): Float {
+    var sum = 0f
+    for (index in pts.indices) {
+        val a = pts[index]
+        val b = pts[(index + 1) % pts.size]
+        sum += a.x * b.y - b.x * a.y
+    }
+    return sum / 2f
+}
+
+private fun isConvex(pts: List<NormalizedPoint>): Boolean {
+    if (pts.size != 4) return false
+    var sign = 0
+    for (index in pts.indices) {
+        val a = pts[index]
+        val b = pts[(index + 1) % pts.size]
+        val c = pts[(index + 2) % pts.size]
+        val cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x)
+        if (abs(cross) < 1e-7f) continue
+        val current = if (cross > 0f) 1 else -1
+        if (sign == 0) sign = current else if (sign != current) return false
+    }
+    return sign != 0
+}
+
+/** Convex polygon containment with consistent edge-side signs. */
+private object NormalizedQuadContainsCheck {
+    fun contains(pts: List<NormalizedPoint>, x: Float, y: Float): Boolean {
+        var sign = 0
+        for (index in pts.indices) {
+            val a = pts[index]
+            val b = pts[(index + 1) % pts.size]
+            val cross = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x)
+            if (abs(cross) < 1e-7f) continue
+            val current = if (cross > 0f) 1 else -1
+            if (sign == 0) sign = current else if (sign != current) return false
+        }
+        return true
+    }
+}
 
 /**
  * One page of the working document.
@@ -63,6 +196,8 @@ data class OcrLine(
  * [layoutFallback] means the original line positions are no longer reliable
  * (lines were merged or split heavily). Lines normally get new auto-placed
  * boxes; if the boxes are unusable, the exporter lays text in a clean column.
+ * [isRedactionMode] locks the page to its original OCR anchors: no column
+ * reflow, no line merging, and every edit stays inside its original box.
  */
 data class PdfPage(
     val index: Int,
@@ -73,6 +208,7 @@ data class PdfPage(
     val heightPt: Float,
     val lines: List<OcrLine>,
     val layoutFallback: Boolean = false,
+    val isRedactionMode: Boolean = false,
 ) {
     fun text(): String = lines.joinToString("\n") { it.text }
 }
@@ -440,6 +576,113 @@ object CoordinateMapper {
         top = (1f - box.top) * pageHeightPt,
     )
 
+    /** Converts one bitmap pixel (top-left origin) to a normalized point. */
+    fun pixelPointToNormalized(
+        xPx: Float,
+        yPx: Float,
+        bitmapWidth: Int,
+        bitmapHeight: Int,
+    ): NormalizedPoint {
+        if (bitmapWidth <= 0 || bitmapHeight <= 0) return NormalizedPoint(0f, 0f)
+        return NormalizedPoint(
+            x = (xPx / bitmapWidth).coerceIn(0f, 1f),
+            y = (yPx / bitmapHeight).coerceIn(0f, 1f),
+        )
+    }
+
+    /** Converts a normalized point to PDF points (bottom-left origin, 72 DPI). */
+    fun normalizedPointToPdf(
+        point: NormalizedPoint,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+    ): PdfPoint = PdfPoint(
+        x = point.x * pageWidthPt,
+        y = (1f - point.y) * pageHeightPt,
+    )
+
+    /** Converts a normalized quad to PDF points, keeping the corner order. */
+    fun normalizedQuadToPdf(
+        quad: NormalizedQuad,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+    ): PdfQuad = PdfQuad(
+        topLeft = normalizedPointToPdf(quad.topLeft, pageWidthPt, pageHeightPt),
+        topRight = normalizedPointToPdf(quad.topRight, pageWidthPt, pageHeightPt),
+        bottomRight = normalizedPointToPdf(quad.bottomRight, pageWidthPt, pageHeightPt),
+        bottomLeft = normalizedPointToPdf(quad.bottomLeft, pageWidthPt, pageHeightPt),
+    )
+
+    /**
+     * Builds the six-element PDF text matrix (Tm) for [text] inside [quad] (PDF
+     * points, bottom-left origin). The baseline follows the top edge from
+     * top-left to top-right, so skewed text keeps the scan's angle.
+     *
+     * [advanceAtSize1] is the font advance width of the text at size 1, so the
+     * horizontal scale fits the whole string inside the physical box width.
+     *
+     * With theta the top-edge angle in PDF space:
+     * a = sx*cos(theta), b = sx*sin(theta), c = -sy*sin(theta), d = sy*cos(theta),
+     * e = baseline x, f = baseline y. The bitmap y-axis points down, so an image
+     * tilt that goes down to the right becomes a counter-clockwise PDF angle:
+     * its baseline vector is (cos(tilt), -sin(tilt)) in PDF space.
+     */
+    fun textMatrixForPdfQuad(quad: PdfQuad, advanceAtSize1: Float): PdfTextPlacement? {
+        if (!(advanceAtSize1 > 0.0001f) || !advanceAtSize1.isFinite()) return null
+        val topX = quad.topRight.x - quad.topLeft.x
+        val topY = quad.topRight.y - quad.topLeft.y
+        val width = hypot(topX, topY)
+        val upX = quad.topLeft.x - quad.bottomLeft.x
+        val upY = quad.topLeft.y - quad.bottomLeft.y
+        val height = hypot(upX, upY)
+        if (!(width > 0.05f) || !(height > 0.05f)) return null
+        val ux = topX / width
+        val uy = topY / width
+        val vx = upX / height
+        val vy = upY / height
+        if (ux * vy - uy * vx <= 0f) return null
+        val fontSize = max(MIN_PDF_FONT_SIZE, height * 0.82f)
+        val naturalWidth = advanceAtSize1 * fontSize
+        if (!(naturalWidth > 0.0001f)) return null
+        val horizontal = (width / naturalWidth).coerceIn(MIN_HORIZONTAL_SCALE, MAX_HORIZONTAL_SCALE)
+        val sx = fontSize * horizontal
+        val sy = fontSize
+        val originX = quad.bottomLeft.x + 0.10f * upX
+        val originY = quad.bottomLeft.y + 0.10f * upY
+        val matrix = PdfTextMatrix(
+            a = sx * ux,
+            b = sx * uy,
+            c = sy * vx,
+            d = sy * vy,
+            e = originX,
+            f = originY,
+        )
+        val xs = listOf(quad.topLeft.x, quad.topRight.x, quad.bottomRight.x, quad.bottomLeft.x)
+        val ys = listOf(quad.topLeft.y, quad.topRight.y, quad.bottomRight.y, quad.bottomLeft.y)
+        return PdfTextPlacement(
+            matrix = matrix,
+            quad = quad,
+            left = xs.min(),
+            bottom = ys.min(),
+            right = xs.max(),
+            top = ys.max(),
+        )
+    }
+
+    /** Same as [textMatrixForPdfQuad] for a normalized quad. */
+    fun textMatrixForNormalizedQuad(
+        quad: NormalizedQuad,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+        advanceAtSize1: Float,
+    ): PdfTextPlacement? = textMatrixForPdfQuad(
+        quad = normalizedQuadToPdf(quad, pageWidthPt, pageHeightPt),
+        advanceAtSize1 = advanceAtSize1,
+    )
+
+    private const val MIN_PDF_FONT_SIZE = 1.5f
+    private const val MIN_HORIZONTAL_SCALE = 0.001f
+    private const val MAX_HORIZONTAL_SCALE = 1.6f
+
     /** Scale factor from bitmap pixels to PDF points, per axis. */
     fun bitmapToPdfScale(
         bitmapWidth: Int,
@@ -515,3 +758,44 @@ data class PdfRect(
     val width: Float get() = right - left
     val height: Float get() = top - bottom
 }
+
+/** A point in PDF points, measured from the bottom-left corner. */
+data class PdfPoint(val x: Float, val y: Float)
+
+/** Four corners in PDF points, clockwise from top-left: TL, TR, BR, BL. */
+data class PdfQuad(
+    val topLeft: PdfPoint,
+    val topRight: PdfPoint,
+    val bottomRight: PdfPoint,
+    val bottomLeft: PdfPoint,
+) {
+    fun points(): List<PdfPoint> = listOf(topLeft, topRight, bottomRight, bottomLeft)
+
+    fun bounds(): PdfRect {
+        val xs = points().map { it.x }
+        val ys = points().map { it.y }
+        return PdfRect(left = xs.min(), bottom = ys.min(), right = xs.max(), top = ys.max())
+    }
+}
+
+/** The six numbers of a PDF text matrix (Tm) `[a b c d e f]`. */
+data class PdfTextMatrix(
+    val a: Float,
+    val b: Float,
+    val c: Float,
+    val d: Float,
+    val e: Float,
+    val f: Float,
+) {
+    val isRotated: Boolean get() = abs(b) > 0.0001f || abs(c) > 0.0001f
+}
+
+/** Text matrix plus the PDF box and quad it was built from. */
+data class PdfTextPlacement(
+    val matrix: PdfTextMatrix,
+    val quad: PdfQuad,
+    val left: Float,
+    val bottom: Float,
+    val right: Float,
+    val top: Float,
+)

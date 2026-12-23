@@ -96,14 +96,29 @@ object DocumentTextCodec {
         if (cleaned.size == page.lines.size) {
             val changed = cleaned.zip(page.lines).any { (text, line) -> text != line.text }
             if (!changed) return page
+            // Same line count: every box, quad, and word anchor stays in place.
             return page.copy(
-                lines = page.lines.mapIndexed { index, old -> old.copy(text = cleaned[index]) },
+                lines = page.lines.mapIndexed { index, old ->
+                    if (old.text == cleaned[index]) old else old.copy(text = cleaned[index])
+                },
             )
         }
         if (cleaned.isEmpty()) {
             // Every line was removed (for example a page that held only a header).
             if (page.lines.isEmpty()) return page
+            if (page.isRedactionMode) return page.copy(lines = emptyList())
             return page.copy(lines = emptyList(), layoutFallback = true)
+        }
+        if (page.isRedactionMode) {
+            // Strict anchoring: never fall back to auto-placed or column boxes.
+            val anchored = LineLayout.autoPlaced(
+                oldLines = page.lines,
+                texts = cleaned,
+                pageIndex = page.index,
+                idPrefix = "doc",
+                isRedactionMode = true,
+            )
+            return page.copy(lines = anchored)
         }
         // Keep the old box of every line that still matches, so removed headers
         // do not pull the remaining text to the top of the page.

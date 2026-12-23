@@ -1,6 +1,7 @@
 package com.pdfixer.app.ocr
 
 import android.graphics.Bitmap
+import android.graphics.Point
 import android.graphics.Rect
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -9,8 +10,10 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.pdfixer.app.domain.model.CoordinateMapper
+import com.pdfixer.app.domain.model.NormalizedPoint
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.OcrWord
+import com.pdfixer.app.domain.model.normalizedQuadFromPoints
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -165,7 +168,13 @@ class MlKitOcrEngine : OcrEngine {
             for (line in block.lines) {
                 val text = line.text.trim()
                 if (text.isEmpty()) continue
-                val rect = line.boundingBox ?: unionOf(line.elements.mapNotNull { it.boundingBox }) ?: continue
+                // ML Kit gives four corners clockwise from top-left. They keep
+                // the true tilt of a skewed scan, unlike the axis-aligned box.
+                val lineCorners = normalizedCorners(line.cornerPoints, bitmap)
+                val rect = line.boundingBox
+                    ?: unionOf(line.elements.mapNotNull { it.boundingBox })
+                    ?: cornerBounds(line.cornerPoints)
+                    ?: continue
                 if (rect.width() <= 0 || rect.height() <= 0) continue
                 val box = CoordinateMapper.pixelBoxToNormalized(
                     leftPx = rect.left,
@@ -179,7 +188,8 @@ class MlKitOcrEngine : OcrEngine {
                 val words = line.elements.mapNotNull { element ->
                     val wordText = element.text.trim()
                     if (wordText.isEmpty()) return@mapNotNull null
-                    val wordRect = element.boundingBox ?: return@mapNotNull null
+                    val wordCorners = normalizedCorners(element.cornerPoints, bitmap)
+                    val wordRect = element.boundingBox ?: cornerBounds(element.cornerPoints) ?: return@mapNotNull null
                     if (wordRect.width() <= 0 || wordRect.height() <= 0) return@mapNotNull null
                     val wordBox = CoordinateMapper.pixelBoxToNormalized(
                         leftPx = wordRect.left,
@@ -189,13 +199,18 @@ class MlKitOcrEngine : OcrEngine {
                         bitmapWidth = bitmap.width,
                         bitmapHeight = bitmap.height,
                     )
-                    if (!wordBox.isUsable()) null else OcrWord(text = wordText, box = wordBox)
+                    if (!wordBox.isUsable()) {
+                        null
+                    } else {
+                        OcrWord(text = wordText, box = wordBox, cornerPoints = wordCorners)
+                    }
                 }
                 raw += OcrLine(
                     id = "p$pageIndex-l${lineNumber++}",
                     text = text,
                     box = box,
                     words = words,
+                    cornerPoints = lineCorners,
                 )
             }
         }
@@ -215,6 +230,35 @@ class MlKitOcrEngine : OcrEngine {
             top = min(top, rect.top)
             right = max(right, rect.right)
             bottom = max(bottom, rect.bottom)
+        }
+        return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
+    }
+
+    /** Normalizes ML Kit's four pixel corners, or returns empty when they are not usable. */
+    private fun normalizedCorners(points: Array<Point>?, bitmap: Bitmap): List<NormalizedPoint> {
+        if (points == null || points.size != 4) return emptyList()
+        val normalized = points.map { point ->
+            CoordinateMapper.pixelPointToNormalized(
+                xPx = point.x.toFloat(),
+                yPx = point.y.toFloat(),
+                bitmapWidth = bitmap.width,
+                bitmapHeight = bitmap.height,
+            )
+        }
+        return if (normalizedQuadFromPoints(normalized) != null) normalized else emptyList()
+    }
+
+    private fun cornerBounds(points: Array<Point>?): Rect? {
+        if (points == null || points.isEmpty()) return null
+        var left = Int.MAX_VALUE
+        var top = Int.MAX_VALUE
+        var right = Int.MIN_VALUE
+        var bottom = Int.MIN_VALUE
+        for (point in points) {
+            left = min(left, point.x)
+            top = min(top, point.y)
+            right = max(right, point.x)
+            bottom = max(bottom, point.y)
         }
         return if (right > left && bottom > top) Rect(left, top, right, bottom) else null
     }

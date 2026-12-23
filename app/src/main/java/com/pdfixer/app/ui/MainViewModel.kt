@@ -140,7 +140,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     hasKey = hasKey,
                     hasVisionKey = hasVisionKey,
                 )
-                val draft = runCatching { draftStore.loadDraft() }.getOrNull()
+                // Repair drafts saved while a layout bug piled edited boxes in the
+                // top margin, so an old draft opens with usable boxes again.
+                val draft = runCatching { draftStore.loadDraft() }.getOrNull()?.let { loadedDraft ->
+                    loadedDraft.copy(pages = loadedDraft.pages.map { LineLayout.repairPiledBoxes(it) })
+                }
                 val themeName = appPrefs.getString(KEY_THEME, ThemeMode.DARK.name) ?: ThemeMode.DARK.name
                 val themeMode = runCatching { ThemeMode.valueOf(themeName) }.getOrDefault(ThemeMode.DARK)
                 Triple(settings, draft, themeMode)
@@ -345,6 +349,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     // Read that layer back so a re-uploaded export needs no OCR.
                     val textLayer = PdfTextLayerReader.read(draftStore.sourcePdfFile)
                         ?.takeIf { it.pages.size == rasters.size }
+                        // Wrong or piled text-layer boxes are worse than OCR. When the
+                        // layer does not look like normal lines, OCR runs instead.
+                        ?.takeIf { layer -> layer.pages.none { LineLayout.looksPiled(it.lines) } }
                     val usingTextLayer = textLayer != null
                     updateProcessing(
                         ProgressInfo(
@@ -897,21 +904,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(boxPreviewOpen = false) }
     }
 
-    /** Moves one text box up or down, or changes its height, in the page preview. Horizontal moves are ignored so boxes stay aligned side to side. */
+    /**
+     * Moves one text box, or changes its height, in the page preview. A box with
+     * OCR corners keeps its own tilt. Straight boxes keep their side edges
+     * locked to the page text column.
+     */
     fun dragLineBox(pageIndex: Int, lineId: String, mode: BoxDragMode, dxNorm: Float, dyNorm: Float) {
         val state = _uiState.value
         if (state.importing || state.aiRunning) return
         if (dxNorm == 0f && dyNorm == 0f) return
         val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
+        if (page.isRedactionMode) return
         val line = page.lines.firstOrNull { it.id == lineId } ?: return
-        // Side edges stay locked to the page text column. Drags move a box up or
-        // down, and the corner handle changes only its height.
-        val (columnLeft, columnRight) = LineLayout.textColumn(page.lines)
-        val newBox = when (mode) {
-            BoxDragMode.MOVE -> BoxEditor.moveVertical(line.box, dyNorm, columnLeft, columnRight)
-            BoxDragMode.RESIZE -> BoxEditor.resizeVertical(line.box, dyNorm, columnLeft, columnRight)
+        val updatedLine = if (line.hasCorners) {
+            when (mode) {
+                BoxDragMode.MOVE -> BoxEditor.moveLine(line, dxNorm, dyNorm)
+                BoxDragMode.RESIZE -> BoxEditor.resizeLine(line, dyNorm)
+            }
+        } else {
+            val (columnLeft, columnRight) = LineLayout.textColumn(page.lines)
+            val newBox = when (mode) {
+                BoxDragMode.MOVE -> BoxEditor.moveVertical(line.box, dyNorm, columnLeft, columnRight)
+                BoxDragMode.RESIZE -> BoxEditor.resizeVertical(line.box, dyNorm, columnLeft, columnRight)
+            }
+            if (newBox == line.box) {
+                line
+            } else {
+                line.copy(
+                    box = newBox,
+                    words = BoxEditor.transformWords(line.words.orEmpty(), line.box, newBox),
+                )
+            }
         }
-        if (newBox == line.box) return
+        if (updatedLine == line) return
         pushUndo("box:$pageIndex:$lineId")
         val newPages = state.pages.map { item ->
             if (item.index != pageIndex) {
@@ -919,14 +944,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 item.copy(
                     lines = item.lines.map { current ->
-                        if (current.id == lineId) {
-                            current.copy(
-                                box = newBox,
-                                words = BoxEditor.transformWords(current.words.orEmpty(), current.box, newBox),
-                            )
-                        } else {
-                            current
-                        }
+                        if (current.id == lineId) updatedLine else current
                     },
                     layoutFallback = false,
                 )
@@ -954,6 +972,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.importing || state.aiRunning) return
         val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
         if (page.lines.isEmpty()) return
+        if (page.isRedactionMode) {
+            postMessage("Redaction mode is on. Boxes are locked to the scan.")
+            return
+        }
         pushUndo(null)
         val newLines = LineLayout.spread(page.lines, page.lines.map { it.text }, page.index, "reset")
         val newPages = state.pages.map { if (it.index == pageIndex) it.copy(lines = newLines, layoutFallback = true) else it }
@@ -966,6 +988,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         scheduleDraftSave(immediate = true)
         postMessage("Page ${page.index} boxes reset.")
+    }
+
+    /**
+     * Turns redaction anchoring on or off for one page. When on, boxes never
+     * move: text edits stay inside the original OCR box and the exporter never
+     * falls back to a single-column layout.
+     */
+    fun setPageRedactionMode(pageIndex: Int, enabled: Boolean) {
+        val state = _uiState.value
+        if (state.importing || state.aiRunning) return
+        val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
+        if (page.isRedactionMode == enabled) return
+        pushUndo(null)
+        val newPages = state.pages.map { if (it.index == pageIndex) it.copy(isRedactionMode = enabled) else it }
+        _uiState.update {
+            it.copy(
+                pages = newPages,
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = false,
+            )
+        }
+        scheduleDraftSave(immediate = true)
+        postMessage(
+            if (enabled) {
+                "Redaction mode on: boxes on page ${page.index} are locked to the scan."
+            } else {
+                "Redaction mode off for page ${page.index}."
+            },
+        )
     }
 
     fun suggestedExportName(format: ExportFormat): String {

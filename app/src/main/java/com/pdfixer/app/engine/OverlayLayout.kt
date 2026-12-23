@@ -2,7 +2,10 @@ package com.pdfixer.app.engine
 
 import com.pdfixer.app.domain.model.CoordinateMapper
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrWord
 import com.pdfixer.app.domain.model.PdfPage
+import com.pdfixer.app.domain.model.PdfPoint
+import com.pdfixer.app.domain.model.PdfQuad
 import kotlin.math.max
 import kotlin.math.min
 
@@ -15,6 +18,8 @@ data class OverlayPiece(
     val top: Float,
     /** Adds a real space glyph after this piece so text tools read spaces between words. */
     val trailingSpace: Boolean = false,
+    /** Rotated scan anchor in PDF points. Null uses the axis-aligned box. */
+    val quad: PdfQuad? = null,
 )
 
 data class OverlayPlan(
@@ -107,25 +112,31 @@ object OverlayLayout {
         val height = page.heightPt.takeIf { it > 1f } ?: 792f
         if (page.lines.none { it.text.isNotBlank() }) return OverlayPlan(emptyList(), page.layoutFallback)
 
+        // Redaction mode: every line stays on its original anchor. There is no
+        // column reflow and no auto-placed box. Edited text is fitted inside the
+        // original box by scaling the PDF text matrix horizontally.
+        if (page.isRedactionMode) {
+            return OverlayPlan(strictPieces(page, width, height), false)
+        }
+
         if (!needsFallback(page, width, height)) {
             val pieces = ArrayList<OverlayPiece>()
             var allLinesValid = true
             for (line in page.lines) {
                 val text = sanitize(line.text)
                 if (text.isEmpty()) continue
-                val clamped = line.box.clamped()
-                val rect = CoordinateMapper.normalizedBoxToPdfRect(clamped, width, height)
-                if (rect.width <= 0.5f || rect.height <= 0.5f) {
-                    allLinesValid = false
-                    break
-                }
                 // Word boxes keep search hits and highlights on the real words,
                 // even when the line box also covers a line number and its gap.
                 val words = wordPieces(line, width, height)
                 if (words != null) {
                     pieces += words
                 } else {
-                    pieces += OverlayPiece(text, rect.left, rect.bottom, rect.right, rect.top)
+                    val piece = linePiece(text, line, width, height)
+                    if (piece == null) {
+                        allLinesValid = false
+                        break
+                    }
+                    pieces += piece
                 }
             }
             if (allLinesValid && pieces.isNotEmpty()) {
@@ -135,6 +146,59 @@ object OverlayLayout {
         return OverlayPlan(flowLayout(page, width, height), true)
     }
 
+    /** Strict anchors for redaction mode: words when the word count matches, else the line. */
+    private fun strictPieces(page: PdfPage, width: Float, height: Float): List<OverlayPiece> {
+        val pieces = ArrayList<OverlayPiece>()
+        for (line in page.lines) {
+            val text = sanitize(line.text)
+            if (text.isEmpty()) continue
+            val words = wordPieces(line, width, height)
+            if (words != null) {
+                pieces += words
+            } else {
+                linePiece(text, line, width, height)?.let { pieces += it }
+            }
+        }
+        return pieces
+    }
+
+    /** One piece for a whole line: rotated OCR corners when present, else the line box. */
+    private fun linePiece(text: String, line: OcrLine, width: Float, height: Float): OverlayPiece? {
+        val quad = line.quad
+        if (quad != null && quad.isUsable()) {
+            val pdfQuad = CoordinateMapper.normalizedQuadToPdf(quad, width, height)
+            val rect = pdfQuad.bounds()
+            if (rect.width <= 0.5f || rect.height <= 0.5f) return null
+            return OverlayPiece(
+                text = text,
+                left = rect.left,
+                bottom = rect.bottom,
+                right = rect.right,
+                top = rect.top,
+                quad = pdfQuad,
+            )
+        }
+        val clamped = line.box.clamped()
+        val rect = CoordinateMapper.normalizedBoxToPdfRect(clamped, width, height)
+        if (rect.width <= 0.5f || rect.height <= 0.5f) return null
+        return OverlayPiece(
+            text = text,
+            left = rect.left,
+            bottom = rect.bottom,
+            right = rect.right,
+            top = rect.top,
+            quad = axisQuad(rect.left, rect.bottom, rect.right, rect.top),
+        )
+    }
+
+    /** Axis-aligned quad for boxes without OCR corners, so every anchor uses the full Tm path. */
+    private fun axisQuad(left: Float, bottom: Float, right: Float, top: Float): PdfQuad = PdfQuad(
+        topLeft = PdfPoint(left, top),
+        topRight = PdfPoint(right, top),
+        bottomRight = PdfPoint(right, bottom),
+        bottomLeft = PdfPoint(left, bottom),
+    )
+
     /**
      * One invisible piece per OCR word, placed at its own box. Returns null
      * when the line has no usable word boxes or the word count no longer
@@ -143,11 +207,11 @@ object OverlayLayout {
     private fun wordPieces(line: OcrLine, width: Float, height: Float): List<OverlayPiece>? {
         val tokens = line.text.trim().split(WHITESPACE).filter { it.isNotEmpty() }
         if (tokens.isEmpty()) return null
-        val wordTokens = ArrayList<Pair<String, com.pdfixer.app.domain.model.NormalizedBox>>()
+        val wordTokens = ArrayList<Pair<String, OcrWord>>()
         for (word in line.words.orEmpty()) {
-            if (!word.box.isUsable()) return null
+            if (!word.hasCorners && !word.box.isUsable()) return null
             for (part in word.text.trim().split(WHITESPACE)) {
-                if (part.isNotEmpty()) wordTokens += part to word.box
+                if (part.isNotEmpty()) wordTokens += part to word
             }
         }
         if (wordTokens.size != tokens.size) return null
@@ -155,16 +219,34 @@ object OverlayLayout {
         for (index in tokens.indices) {
             val text = sanitize(tokens[index])
             if (text.isEmpty()) return null
-            val rect = CoordinateMapper.normalizedBoxToPdfRect(wordTokens[index].second.clamped(), width, height)
-            if (rect.width <= 0.5f || rect.height <= 0.5f) return null
-            pieces += OverlayPiece(
-                text = text,
-                left = rect.left,
-                bottom = rect.bottom,
-                right = rect.right,
-                top = rect.top,
-                trailingSpace = index < tokens.lastIndex,
-            )
+            val word = wordTokens[index].second
+            val rotated = word.quad
+            if (rotated != null) {
+                val pdfQuad = CoordinateMapper.normalizedQuadToPdf(rotated, width, height)
+                val rect = pdfQuad.bounds()
+                if (rect.width <= 0.5f || rect.height <= 0.5f) return null
+                pieces += OverlayPiece(
+                    text = text,
+                    left = rect.left,
+                    bottom = rect.bottom,
+                    right = rect.right,
+                    top = rect.top,
+                    trailingSpace = index < tokens.lastIndex,
+                    quad = pdfQuad,
+                )
+            } else {
+                val rect = CoordinateMapper.normalizedBoxToPdfRect(word.box.clamped(), width, height)
+                if (rect.width <= 0.5f || rect.height <= 0.5f) return null
+                pieces += OverlayPiece(
+                    text = text,
+                    left = rect.left,
+                    bottom = rect.bottom,
+                    right = rect.right,
+                    top = rect.top,
+                    trailingSpace = index < tokens.lastIndex,
+                    quad = axisQuad(rect.left, rect.bottom, rect.right, rect.top),
+                )
+            }
         }
         return pieces
     }
@@ -176,6 +258,8 @@ object OverlayLayout {
      * adjust them in the preview.
      */
     fun needsFallback(page: PdfPage, widthPt: Float = page.widthPt, heightPt: Float = page.heightPt): Boolean {
+        // Redaction mode uses strict anchors and never reflows a column.
+        if (page.isRedactionMode) return false
         val nonBlank = page.lines.filter { it.text.isNotBlank() }
         if (nonBlank.isEmpty()) return false
         if (nonBlank.any { !it.box.isUsable() || it.text.contains('\n') || it.text.contains('\r') || it.text.contains('\t') }) {

@@ -1,5 +1,7 @@
 package com.pdfixer.app.ocr
 
+import com.pdfixer.app.domain.model.NormalizedPoint
+import com.pdfixer.app.domain.model.NormalizedQuad
 import com.pdfixer.app.domain.model.OcrLine
 import kotlin.math.abs
 import kotlin.math.max
@@ -26,9 +28,14 @@ object OcrLineMerger {
     /** Slightly wider gap that still reads as one line when neither part is a number. */
     private const val MEDIUM_GAP = 0.12f
 
-    fun merge(raw: List<OcrLine>, pageIndex: Int = 0): List<OcrLine> {
+    /**
+     * Joins raw OCR fragments into visual rows. When [isRedactionMode] is true
+     * the merge is skipped, so every fragment keeps its exact coordinates and
+     * reading order.
+     */
+    fun merge(raw: List<OcrLine>, pageIndex: Int = 0, isRedactionMode: Boolean = false): List<OcrLine> {
         val fragments = raw.filter { it.text.isNotBlank() }
-        if (fragments.size <= 1) return relabel(fragments, pageIndex)
+        if (isRedactionMode || fragments.size <= 1) return relabel(fragments, pageIndex)
 
         data class Row(val items: MutableList<OcrLine>, var centerY: Float, var height: Float)
 
@@ -78,6 +85,7 @@ object OcrLineMerger {
                         text = (current.text.trimEnd() + " " + next.text.trimStart()).trim(),
                         box = current.box.union(next.box),
                         words = current.words.orEmpty() + next.words.orEmpty(),
+                        cornerPoints = mergeRowCorners(current, next),
                     )
                 } else {
                     merged += current
@@ -99,6 +107,29 @@ object OcrLineMerger {
                 text = line.text,
                 box = line.box,
                 words = line.words.orEmpty(),
+                cornerPoints = line.cornerPoints,
             )
         }
+
+    /**
+     * Corners of a joined row. Both parts must have OCR corners with almost the
+     * same tilt. The outer corners of the two parts form the merged quad.
+     */
+    private fun mergeRowCorners(left: OcrLine, right: OcrLine): List<NormalizedPoint> {
+        val a = left.quad ?: return emptyList()
+        val b = right.quad ?: return emptyList()
+        val leftIsFirst = left.box.left <= right.box.left
+        val first = if (leftIsFirst) a else b
+        val second = if (leftIsFirst) b else a
+        if (abs(first.rotationRadians - second.rotationRadians) > MAX_ROW_ANGLE_DIFF) return emptyList()
+        val merged = NormalizedQuad(
+            topLeft = first.topLeft,
+            topRight = second.topRight,
+            bottomRight = second.bottomRight,
+            bottomLeft = first.bottomLeft,
+        )
+        return if (merged.isUsable()) merged.points() else emptyList()
+    }
+
+    private const val MAX_ROW_ANGLE_DIFF = 0.09f // about 5 degrees
 }

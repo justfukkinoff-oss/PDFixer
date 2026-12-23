@@ -1,14 +1,19 @@
 package com.pdfixer.app.pdf
 
 import com.pdfixer.app.domain.model.NormalizedBox
+import com.pdfixer.app.domain.model.NormalizedPoint
+import com.pdfixer.app.domain.model.NormalizedQuad
 import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.OcrWord
+import com.pdfixer.app.domain.model.PdfPoint
+import com.pdfixer.app.domain.model.normalizedQuadFromPoints
 import com.pdfixer.app.engine.PdfFontMetrics
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.Charset
 import java.util.zip.Inflater
 import kotlin.math.abs
+import kotlin.math.hypot
 import kotlin.math.max
 
 /** Text layer read from a PDFixer export, one entry per page. */
@@ -628,20 +633,17 @@ private object PdfTextLayerReaderBuildLines {
         if (fragments.isEmpty()) return emptyList()
         val groups = ArrayList<LineGroup>()
         for (fragment in fragments) {
-            val center = (fragment.box.top + fragment.box.bottom) / 2f
+            val center = fragment.center()
             val height = max(fragment.box.height, 0.001f)
             val last = groups.lastOrNull()
-            if (last != null) {
-                val tolerance = 0.55f * max(last.height, height)
-                if (abs(center - last.centerY) <= tolerance) {
-                    val count = last.items.size
-                    last.items += fragment
-                    last.centerY = (last.centerY * count + center) / (count + 1)
-                    last.height = (last.height * count + height) / (count + 1)
-                    continue
-                }
+            if (last != null && belongsToGroup(last, fragment, height)) {
+                val count = last.items.size
+                last.items += fragment
+                last.centerY = (last.centerY * count + center.y) / (count + 1)
+                last.height = (last.height * count + height) / (count + 1)
+                continue
             }
-            groups += LineGroup(mutableListOf(fragment), center, height)
+            groups += LineGroup(mutableListOf(fragment), center.y, height, fragment.quad())
         }
         val lines = ArrayList<OcrLine>(groups.size)
         var number = 0
@@ -656,8 +658,9 @@ private object PdfTextLayerReaderBuildLines {
             }
             val text: String
             val words: List<OcrWord>
+            val lineCorners = mergeRowQuads(ordered)
             if (allSingleWords) {
-                words = ordered.map { OcrWord(it.text.trim(), it.box.clamped()) }
+                words = ordered.map { OcrWord(it.text.trim(), it.box.clamped(), it.cornerPoints) }
                 text = words.joinToString(" ") { it.text }
             } else {
                 text = ordered.joinToString(" ") { it.text.trim() }
@@ -671,15 +674,65 @@ private object PdfTextLayerReaderBuildLines {
                 text = text,
                 box = union,
                 words = words,
+                cornerPoints = lineCorners,
             )
         }
         return lines
+    }
+
+    /**
+     * Words of a skewed line have different vertical centers, so compare them
+     * to the line's own tilt: a word joins the row when its center is close to
+     * the row's baseline direction, not when its Y matches.
+     */
+    private fun belongsToGroup(group: LineGroup, fragment: RawTextFragment, height: Float): Boolean {
+        val tolerance = 0.55f * max(group.height, height)
+        val anchor = group.anchorQuad
+        val quad = fragment.quad()
+        if (anchor != null && quad != null) {
+            val ux = anchor.topRight.x - anchor.topLeft.x
+            val uy = anchor.topRight.y - anchor.topLeft.y
+            val length = hypot(ux.toDouble(), uy.toDouble()).toFloat()
+            if (length > 0.0001f) {
+                val dirX = ux / length
+                val dirY = uy / length
+                val anchorBox = group.items.first().box
+                val anchorCenterX = (anchorBox.left + anchorBox.right) / 2f
+                val anchorCenterY = (anchorBox.top + anchorBox.bottom) / 2f
+                val center = fragment.center()
+                val dx = center.x - anchorCenterX
+                val dy = center.y - anchorCenterY
+                val perpendicular = abs(-dirY * dx + dirX * dy)
+                return perpendicular <= tolerance
+            }
+        }
+        return abs(fragment.center().y - group.centerY) <= tolerance
+    }
+
+    /** Line corners from the first and last word quads of a row. */
+    private fun mergeRowQuads(items: List<RawTextFragment>): List<NormalizedPoint> {
+        if (items.isEmpty()) return emptyList()
+        val quads = items.map { it.quad() }
+        if (quads.any { it == null }) {
+            return if (items.size == 1) quads[0]?.points().orEmpty() else emptyList()
+        }
+        val first = quads.first()!!
+        val last = quads.last()!!
+        if (abs(first.rotationRadians - last.rotationRadians) > 0.09f) return emptyList()
+        val merged = NormalizedQuad(
+            topLeft = first.topLeft,
+            topRight = last.topRight,
+            bottomRight = last.bottomRight,
+            bottomLeft = first.bottomLeft,
+        )
+        return if (merged.isUsable()) merged.points() else emptyList()
     }
 
     private class LineGroup(
         val items: MutableList<RawTextFragment>,
         var centerY: Float,
         var height: Float,
+        val anchorQuad: NormalizedQuad?,
     )
 }
 
@@ -687,7 +740,15 @@ private data class RawTextFragment(
     val text: String,
     val box: NormalizedBox,
     val isWord: Boolean,
-)
+    val cornerPoints: List<NormalizedPoint> = emptyList(),
+) {
+    fun quad(): NormalizedQuad? = normalizedQuadFromPoints(cornerPoints)
+
+    fun center(): NormalizedPoint = NormalizedPoint(
+        x = (box.left + box.right) / 2f,
+        y = (box.top + box.bottom) / 2f,
+    )
+}
 
 private data class TokenSpan(val text: String, val start: Double, val end: Double)
 
@@ -844,41 +905,72 @@ private class ContentTextParser(
         val d = combined[3]
         val e = combined[4]
         val f = combined[5]
-        if (abs(b) > 1e-4 || abs(c) > 1e-4) return
-        if (a <= 0.0 || d <= 0.0 || fontSize <= 0.0 || horizontalScale <= 0.0) return
+        if (fontSize <= 0.0 || horizontalScale <= 0.0) return
+        // Reject mirrored or collapsed text matrices.
+        if (a * d - b * c <= 0.0) return
+        // Glyph top and bottom offsets along the text "up" vector (c, d).
+        val upScaleTop = fontSize * 0.90 / 0.82
+        val upScaleBottom = -fontSize * 0.10 / 0.82
 
-        val height = fontSize * d / 0.82
-        val topY = f + height * 0.90
-        val bottomY = f - height * 0.10
+        fun corner(textPosition: Double, upScale: Double): PdfPoint = PdfPoint(
+            x = (e + a * textPosition + c * upScale).toFloat(),
+            y = (f + b * textPosition + d * upScale).toFloat(),
+        )
+
+        fun emitRange(tokenText: String, start: Double, end: Double, isWord: Boolean) {
+            emit(
+                text = tokenText,
+                topLeft = corner(start, upScaleTop),
+                topRight = corner(end, upScaleTop),
+                bottomRight = corner(end, upScaleBottom),
+                bottomLeft = corner(start, upScaleBottom),
+                isWord = isWord,
+            )
+        }
+
         if (tokens.size == 1) {
             val token = tokens[0]
-            emit(token.text, e + a * token.start, e + a * token.end, bottomY, topY, isWord = true)
+            emitRange(token.text, token.start, token.end, isWord = true)
         } else {
             val first = tokens.first()
             val last = tokens.last()
             val joined = tokens.joinToString(" ") { it.text }
-            emit(joined, e + a * first.start, e + a * last.end, bottomY, topY, isWord = false)
+            emitRange(joined, first.start, last.end, isWord = false)
         }
     }
 
     private fun emit(
         text: String,
-        x0: Double,
-        x1: Double,
-        bottomY: Double,
-        topY: Double,
+        topLeft: PdfPoint,
+        topRight: PdfPoint,
+        bottomRight: PdfPoint,
+        bottomLeft: PdfPoint,
         isWord: Boolean,
     ) {
         if (text.isEmpty()) return
-        val left = minOf(x0, x1)
-        val right = maxOf(x0, x1)
-        val leftNorm = ((left - originX) / pageWidth).toFloat()
-        val rightNorm = ((right - originX) / pageWidth).toFloat()
-        val topNorm = (1.0 - (topY - originY) / pageHeight).toFloat()
-        val bottomNorm = (1.0 - (bottomY - originY) / pageHeight).toFloat()
-        val box = NormalizedBox(leftNorm, topNorm, rightNorm, bottomNorm).clamped()
+        fun normX(x: Float): Float = ((x - originX) / pageWidth).toFloat()
+        fun normY(y: Float): Float = (1.0 - (y - originY) / pageHeight).toFloat()
+        val points = listOf(
+            NormalizedPoint(normX(topLeft.x), normY(topLeft.y)),
+            NormalizedPoint(normX(topRight.x), normY(topRight.y)),
+            NormalizedPoint(normX(bottomRight.x), normY(bottomRight.y)),
+            NormalizedPoint(normX(bottomLeft.x), normY(bottomLeft.y)),
+        )
+        val quad = normalizedQuadFromPoints(points)
+        val box = if (quad != null) {
+            quad.boundingBox.clamped()
+        } else {
+            val xs = points.map { it.x }
+            val ys = points.map { it.y }
+            NormalizedBox(xs.min(), ys.min(), xs.max(), ys.max()).clamped()
+        }
         if (!box.isUsable()) return
-        fragments += RawTextFragment(text = text, box = box, isWord = isWord)
+        fragments += RawTextFragment(
+            text = text,
+            box = box,
+            isWord = isWord,
+            cornerPoints = if (quad != null) quad.points() else emptyList(),
+        )
     }
 
     private fun moveLine(tx: Double, ty: Double) {
