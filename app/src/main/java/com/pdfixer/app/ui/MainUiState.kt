@@ -7,7 +7,9 @@ import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.ProgressInfo
 import com.pdfixer.app.domain.model.SavedRule
 import com.pdfixer.app.domain.model.SelectionInfo
+import com.pdfixer.app.engine.AutoCleanSummary
 import com.pdfixer.app.engine.FindOptions
+import com.pdfixer.app.engine.ReviewQueueItem
 
 enum class AppScreen { HOME, PROCESSING, EDITOR }
 
@@ -47,6 +49,8 @@ data class UiState(
     val aiModelsEndpoint: String = "",
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
+    val reviewQueue: List<ReviewQueueItem> = emptyList(),
+    val lastAutoCleanSummary: AutoCleanSummary? = null,
 ) {
     val currentPage: PdfPage? get() = pages.getOrNull(currentPageIndex)
     val enabledRuleCount: Int get() = rules.count { it.enabled }

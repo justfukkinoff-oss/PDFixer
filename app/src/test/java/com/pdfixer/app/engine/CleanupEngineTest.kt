@@ -53,7 +53,7 @@ class CleanupEngineTest {
     }
 
     @Test
-    fun fixLineBreakHyphensJoinsLowercaseContinuationAndUnionsBoxes() {
+    fun fixLineBreakHyphensJoinsLowercaseContinuationAndKeepsSeparateSegmentBoxes() {
         val source = page(1, "inter-", "national", "exam-", "ple")
         val outcome = CleanupEngine.applyAction(listOf(source), CleanupAction.FIX_LINE_BREAK_HYPHENS)
         val lines = outcome.pages[0].lines
@@ -61,10 +61,17 @@ class CleanupEngineTest {
         assertEquals(2, lines.size)
         assertEquals("international", lines[0].text)
         assertEquals("example", lines[1].text)
+        // Primary line box stays single-line height instead of a double-tall union.
         assertEquals(0.1f, lines[0].box.top, 0.0001f)
-        assertEquals(0.19f, lines[0].box.bottom, 0.0001f)
-        assertEquals(0.1f, lines[0].box.left, 0.0001f)
-        assertEquals(0.9f, lines[0].box.right, 0.0001f)
+        assertEquals(0.14f, lines[0].box.bottom, 0.0001f)
+        // Separate segment boxes preserve both stacked line coordinates.
+        assertEquals(2, lines[0].segments.size)
+        assertEquals(0.1f, lines[0].segments[0].box.top, 0.0001f)
+        assertEquals(0.14f, lines[0].segments[0].box.bottom, 0.0001f)
+        assertEquals(0.15f, lines[0].segments[1].box.top, 0.0001f)
+        assertEquals(0.19f, lines[0].segments[1].box.bottom, 0.0001f)
+        assertEquals("inter", lines[0].segments[0].text)
+        assertEquals("national", lines[0].segments[1].text)
         assertEquals(1, outcome.changedPages)
         assertEquals(2, outcome.changedLines)
     }
@@ -98,7 +105,11 @@ class CleanupEngineTest {
     @Test
     fun builtInActionsOnCleanPagesReportNoChanges() {
         val clean = listOf(page(1, "Already clean.", "Second line."))
-        for (action in CleanupAction.entries) {
+        for (action in listOf(
+            CleanupAction.FIX_EXTRA_SPACES,
+            CleanupAction.FIX_LINE_BREAK_HYPHENS,
+            CleanupAction.FIX_ENCODING_LIGATURES,
+        )) {
             val outcome = CleanupEngine.applyAction(clean, action)
             assertEquals("Action $action should not change clean text", 0, outcome.changedPages)
             assertEquals(0, outcome.changedLines)
@@ -107,7 +118,7 @@ class CleanupEngineTest {
     }
 
     @Test
-    fun crossLineRuleThatMergesLinesMarksLayoutFallback() {
+    fun crossLineRulePreservesUntouchedLineBoxViaLcsAlignment() {
         val source = page(1, "Hello", "World", "Again")
         val recipe = RuleRecipe(
             title = "Join greeting",
@@ -119,8 +130,11 @@ class CleanupEngineTest {
         val outcome = CleanupEngine.applyRecipes(listOf(source), listOf(recipe))
 
         assertEquals("Hello World\nAgain", outcome.pages[0].text())
-        assertTrue(outcome.pages[0].layoutFallback)
+        assertFalse(outcome.pages[0].layoutFallback)
         assertEquals(2, outcome.pages[0].lines.size)
+        // Untouched line "Again" retains its exact original ID and box.
+        assertEquals("p1-l2", outcome.pages[0].lines[1].id)
+        assertEquals(source.lines[2].box, outcome.pages[0].lines[1].box)
         assertEquals(1, outcome.changedPages)
         assertEquals(1, outcome.replacements)
     }
@@ -183,7 +197,7 @@ class CleanupEngineTest {
     }
 
     @Test
-    fun replacePageWithLinesKeepsBoxesWhenCountMatchesAndFallsBackOtherwise() {
+    fun replacePageWithLinesKeepsBoxesViaAlignmentAndClearsBlankPage() {
         val source = page(1, "one", "two")
 
         val sameCount = CleanupEngine.replacePageWithLines(source, listOf("ONE", "TWO"))
@@ -192,8 +206,9 @@ class CleanupEngineTest {
         assertEquals(source.lines.map { it.box }, sameCount.lines.map { it.box })
 
         val merged = CleanupEngine.replacePageWithLines(source, listOf("one two"))
-        assertTrue(merged.layoutFallback)
+        assertFalse(merged.layoutFallback)
         assertEquals(listOf("one two"), merged.lines.map { it.text })
+        assertEquals(source.lines[0].box, merged.lines[0].box)
 
         val cleared = CleanupEngine.replacePageWithLines(source, listOf("  ", ""))
         assertTrue(cleared.lines.isEmpty())

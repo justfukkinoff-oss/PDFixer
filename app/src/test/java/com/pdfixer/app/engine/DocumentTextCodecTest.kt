@@ -50,14 +50,38 @@ class DocumentTextCodecTest {
     }
 
     @Test
-    fun addingALineMarksThatPageForFallbackLayout() {
+    fun addingALineKeepsUntouchedBoxesAndInterpolatesInsertedLine() {
         val pages = listOf(page(1, listOf("1 FIRST", "2 SECOND")))
         val edited = "1 FIRST\n1A NEW LINE\n2 SECOND"
 
         val decoded = DocumentTextCodec.applyToPages(pages, edited)
 
-        assertTrue(decoded.single().layoutFallback)
-        assertEquals(listOf("1 FIRST", "1A NEW LINE", "2 SECOND"), decoded.single().lines.map { it.text })
+        assertFalse(decoded.single().layoutFallback)
+        val lines = decoded.single().lines
+        assertEquals(listOf("1 FIRST", "1A NEW LINE", "2 SECOND"), lines.map { it.text })
+        assertEquals(pages.single().lines[0].id, lines[0].id)
+        assertEquals(pages.single().lines[0].box, lines[0].box)
+        assertEquals(pages.single().lines[1].id, lines[2].id)
+        assertEquals(pages.single().lines[1].box, lines[2].box)
+        assertTrue(lines[1].box.top > lines[0].box.top && lines[1].box.top < lines[2].box.top)
+    }
+
+    @Test
+    fun mismatchedPageMarkersDoNotCascadeDriftAcrossPages() {
+        val pages = listOf(
+            page(1, listOf("P1 A", "P1 B")),
+            page(2, listOf("P2 C", "P2 D")),
+            page(3, listOf("P3 E", "P3 F")),
+        )
+        // Page 2 marker is missing/deleted, leaving Page 3 marker intact.
+        val edited = "P1 A fixed\n=== PAGE 3 ===\nP3 E fixed\nP3 F"
+
+        val decoded = DocumentTextCodec.applyToPages(pages, edited)
+
+        // Page 3 keeps its own edited lines cleanly without cross-page slicing.
+        assertEquals(listOf("P3 E fixed", "P3 F"), decoded[2].lines.map { it.text })
+        // Page 2 was unmatched by marker so it stays untouched rather than shifting.
+        assertEquals(listOf("P2 C", "P2 D"), decoded[1].lines.map { it.text })
     }
 
     @Test
