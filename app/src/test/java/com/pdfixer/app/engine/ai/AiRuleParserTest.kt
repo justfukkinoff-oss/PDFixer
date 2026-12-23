@@ -108,9 +108,9 @@ class AiRuleParserTest {
     }
 
     @Test
-    fun cleanedLinesStripCodeFencesAndBlankEdges() {
+    fun cleanedLinesStripCodeFencesAndPreserveEdgeBlankLines() {
         val reply = "```text\n\nHello world\nSecond line  \n\n```"
-        assertEquals(listOf("Hello world", "Second line"), AiRuleParser.parseCleanedLines(reply))
+        assertEquals(listOf("", "Hello world", "Second line", ""), AiRuleParser.parseCleanedLines(reply))
         assertEquals(listOf("One", "Two"), AiRuleParser.parseCleanedLines("One\r\nTwo"))
     }
 

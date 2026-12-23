@@ -53,14 +53,12 @@ class SearchablePdfWriterTest {
         assertEquals(2, Regex("/Filter /DCTDecode").findAll(text).count())
         assertEquals(1, Regex("/MediaBox \\[0 0 612 792\\]").findAll(text).count())
         assertEquals(1, Regex("/MediaBox \\[0 0 612 842\\]").findAll(text).count())
-        // One visible image per page and one invisible text object per page with text.
         assertEquals(2, Regex("/Im0 Do").findAll(text).count())
         assertEquals(2, Regex("\n3 Tr\n").findAll(text).count())
         assertTrue(text.contains("(Hello \\(PDF\\)) Tj"))
         assertTrue(text.contains("(Search me) Tj"))
         assertTrue(text.contains("(Second page) Tj"))
 
-        // Check every xref offset points at the right object header.
         val startXref = Regex("startxref\n(\\d+)\n%%EOF").find(text)!!.groupValues[1].toInt()
         val xrefLines = text.substring(startXref).split("\n")
         assertEquals("xref", xrefLines[0])
@@ -187,5 +185,36 @@ class SearchablePdfWriterTest {
         assertEquals(1, preview.totalReplacements)
         assertEquals(listOf(1, 2), preview.targetPageIndices)
         assertEquals(listOf(recipe), preview.recipes)
+    }
+
+    @Test
+    fun overlayLayoutUsesPerWordBoxesAndIgnoresStickyPageFallback() {
+        val w1 = com.pdfixer.app.domain.model.OcrWord("w1", "Hello", com.pdfixer.app.domain.model.NormalizedBox(0.10f, 0.10f, 0.25f, 0.13f))
+        val w2 = com.pdfixer.app.domain.model.OcrWord("w2", "World", com.pdfixer.app.domain.model.NormalizedBox(0.30f, 0.10f, 0.45f, 0.13f))
+        val page = com.pdfixer.app.domain.model.PdfPage(
+            index = 1,
+            imagePath = "/tmp/1.jpg",
+            widthPx = 1000,
+            heightPx = 1400,
+            widthPt = 612f,
+            heightPt = 792f,
+            lines = listOf(
+                com.pdfixer.app.domain.model.OcrLine(
+                    id = "l0",
+                    text = "Hello World",
+                    box = com.pdfixer.app.domain.model.NormalizedBox(0.10f, 0.10f, 0.45f, 0.13f),
+                    words = listOf(w1, w2),
+                ),
+            ),
+            layoutFallback = true,
+        )
+
+        val plan = OverlayLayout.plan(page)
+        assertFalse(plan.usedFallback)
+        assertEquals(2, plan.pieces.size)
+        assertEquals("Hello", plan.pieces[0].text)
+        assertEquals("World", plan.pieces[1].text)
+        assertEquals(61.2f, plan.pieces[0].left, 0.1f)
+        assertEquals(183.6f, plan.pieces[1].left, 0.1f)
     }
 }
