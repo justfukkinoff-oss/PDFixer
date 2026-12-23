@@ -23,6 +23,7 @@ import com.pdfixer.app.domain.model.ProjectDraft
 import com.pdfixer.app.domain.model.RuleRecipe
 import com.pdfixer.app.domain.model.RuleSource
 import com.pdfixer.app.domain.model.SavedRule
+import com.pdfixer.app.engine.AiImageEncoder
 import com.pdfixer.app.domain.model.SelectionInfo
 import com.pdfixer.app.engine.AiImageEncoder
 import com.pdfixer.app.engine.CleanupEngine
@@ -587,7 +588,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------
     // One-tap built-in cleanups
     // ---------------------------------------------------------------------
-
+        if (action == CleanupAction.AUTO_CLEAN) {
+            runAutoClean()
+            return
+        }
     fun applyCleanup(action: CleanupAction) {
         val state = _uiState.value
         if (state.screen != AppScreen.EDITOR) return
@@ -601,6 +605,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         commitPages(
             newPages = outcome.pages,
             message = "${action.title}: fixed ${outcome.changedLines} $lineWord on ${outcome.changedPages} $pageWord.",
+            clearSelection = true,
+            immediateSave = true,
+        )
+    }
+    /** Runs the offline non-LLM automated cleanup pipeline across all pages. */
+    fun runAutoClean() {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR || state.pages.isEmpty()) return
+        val result = AutoCleanEngine.run(state.pages)
+        _uiState.update {
+            it.copy(
+                reviewQueue = result.reviewQueue,
+                lastAutoCleanSummary = result.summary,
+            )
+        }
+        if (result.summary.changedPages == 0) {
+            val reviewCount = result.reviewQueue.size
+            val suffix = if (reviewCount > 0) " $reviewCount suspect token(s) queued for review." else ""
+            postMessage("Auto-Clean: nothing to fix.$suffix")
+            return
+        }
+        val summary = result.summary
+        val reviewNote = if (result.reviewQueue.isNotEmpty()) {
+            " ${result.reviewQueue.size} suspect token(s) ready for review."
+        } else {
+            ""
+        }
+        commitPages(
+            newPages = result.pages,
+            message = "Auto-Clean: ${summary.totalFixes} fix(es) across ${summary.changedPages} page(s).$reviewNote",
+            clearSelection = true,
+            immediateSave = true,
+        )
+    }
+
+    /** Batch-replaces every occurrence of a review-queue token in-place across all pages. */
+    fun applyReviewQueueReplacement(normalizedToken: String, replacement: String) {
+        val state = _uiState.value
+        if (state.screen != AppScreen.EDITOR) return
+        val (newPages, count) = AutoCleanEngine.batchReplaceToken(state.pages, normalizedToken, replacement)
+        if (count == 0) {
+            postMessage("No matches found for \"$normalizedToken\".")
+            return
+        }
+        val remaining = state.reviewQueue.filterNot { it.normalizedToken.equals(normalizedToken, ignoreCase = true) }
+        _uiState.update { it.copy(reviewQueue = remaining) }
+        commitPages(
+            newPages = newPages,
+            message = "Replaced $count occurrence(s) of \"$normalizedToken\" with \"$replacement\".",
             clearSelection = true,
             immediateSave = true,
         )

@@ -246,6 +246,7 @@ private fun cleanupIcon(action: CleanupAction): ImageVector = when (action) {
     CleanupAction.FIX_EXTRA_SPACES -> Icons.Rounded.SpaceBar
     CleanupAction.FIX_LINE_BREAK_HYPHENS -> Icons.Rounded.Link
     CleanupAction.FIX_ENCODING_LIGATURES -> Icons.Rounded.TextFields
+        CleanupAction.AUTO_CLEAN -> Icons.Rounded.AutoFixHigh
 }
 
 @OptIn(ExperimentalLayoutApi::class)
