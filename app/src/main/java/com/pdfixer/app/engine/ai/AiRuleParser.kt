@@ -79,16 +79,16 @@ object AiRuleParser {
         return recipes
     }
 
-    /** Extracts and tidies cleaned page text from a plain-text AI reply. */
+    /** Extracts cleaned page lines from a plain-text AI reply without stripping edge blank lines. */
     fun parseCleanedLines(content: String): List<String> {
         val text = parseCleanedText(content)
         return text.split("\n")
     }
 
-    /** Extracts and tidies a cleaned text block from a plain-text AI reply. */
+    /** Extracts a cleaned text block from a plain-text AI reply without silently stripping edge blank lines. */
     fun parseCleanedText(content: String): String {
-        val text = stripFencesAndTrim(content)
-        if (text.isEmpty()) {
+        val text = stripFencesPreservingBlanks(content)
+        if (text.isBlank()) {
             throw AiException("The AI returned an empty page. Nothing was changed.")
         }
         return text
@@ -101,6 +101,24 @@ object AiRuleParser {
             throw AiException("The AI returned an empty description. Nothing was changed.")
         }
         return text
+    }
+
+    /** Strips optional markdown code fences while preserving leading/trailing blank lines. */
+    private fun stripFencesPreservingBlanks(content: String): String {
+        var text = content.replace("\r\n", "\n").replace('\r', '\n')
+        val leadingTrimmed = text.trimStart()
+        if (leadingTrimmed.startsWith("```")) {
+            text = leadingTrimmed.substringAfter('\n', "")
+        }
+        val trailingTrimmed = text.trimEnd()
+        if (trailingTrimmed.endsWith("```")) {
+            text = trailingTrimmed.dropLast(3)
+            // Drop only the single newline immediately preceding the closing fence.
+            if (text.endsWith('\n')) text = text.dropLast(1)
+        }
+        val lines = text.split("\n").map { it.trimEnd() }
+        if (lines.all { it.isBlank() }) return ""
+        return lines.joinToString("\n")
     }
 
     private fun stripFencesAndTrim(content: String): String {

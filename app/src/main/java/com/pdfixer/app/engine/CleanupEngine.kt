@@ -3,6 +3,7 @@ package com.pdfixer.app.engine
 import com.pdfixer.app.domain.model.CleanupAction
 import com.pdfixer.app.domain.model.NormalizedBox
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrSegment
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.RuleRecipe
 import java.util.UUID
@@ -128,6 +129,20 @@ object CleanupEngine {
         action: CleanupAction,
         targetIndices: Set<Int>? = null,
     ): CleanupOutcome {
+        if (action == CleanupAction.AUTO_CLEAN) {
+            val autoResult = AutoCleanEngine.run(pages)
+            val changedLines = autoResult.summary.flaggedHeaderFooterLines +
+                autoResult.summary.normalizedTokens +
+                autoResult.summary.borderPipesRemoved +
+                autoResult.summary.numericSwapsFixed +
+                autoResult.summary.consensusFixes +
+                autoResult.summary.hyphenJoins
+            return CleanupOutcome(
+                pages = autoResult.pages,
+                changedPages = autoResult.summary.changedPages,
+                changedLines = changedLines,
+            )
+        }
         var changedPages = 0
         var changedLines = 0
         val out = pages.map { page ->
@@ -136,6 +151,7 @@ object CleanupEngine {
                 CleanupAction.FIX_EXTRA_SPACES -> mapEachLine(page) { fixExtraSpaces(it) }
                 CleanupAction.FIX_ENCODING_LIGATURES -> mapEachLine(page) { fixEncodingAndLigatures(it) }
                 CleanupAction.FIX_LINE_BREAK_HYPHENS -> joinHyphenatedLines(page)
+                CleanupAction.AUTO_CLEAN -> error("Handled above")
             }
             if (result.changedLines > 0) {
                 changedPages += 1
@@ -150,43 +166,139 @@ object CleanupEngine {
         var changed = 0
         val lines = page.lines.map { line ->
             val next = transform(line.text)
-            if (next != line.text) changed += 1
-            line.copy(text = next)
+            if (next != line.text) {
+                changed += 1
+                updateLinePreservingGeometry(line, next)
+            } else {
+                line
+            }
         }
         return LineTransformResult(lines, changed)
     }
 
-    private fun joinHyphenatedLines(page: PdfPage): LineTransformResult {
+    /**
+     * Joins stacked hyphenated lines while keeping each line's original segment box
+     * separate inside [OcrLine.segments] instead of creating a double-tall union box.
+     * That preserves true glyph height and font size during PDF overlay rendering.
+     */
+    internal fun joinHyphenatedLines(page: PdfPage): LineTransformResult {
         val source = page.lines
         val out = ArrayList<OcrLine>(source.size)
         var changed = 0
         var i = 0
         while (i < source.size) {
-            var line = source[i].copy(text = source[i].text.replace("\u00AD", ""))
+            var currentText = source[i].text.replace("\u00AD", "")
+            var currentSegments = segmentsOf(source[i])
+            var currentWords = source[i].safeWords()
             var merges = 0
             while (i + 1 < source.size) {
-                val endsWithSoftHyphen = source[i].text.endsWith("\u00AD")
-                val currentEndsWithHyphen = LINE_END_HYPHEN.containsMatchIn(line.text)
-                val nextTrimmed = source[i + 1].text.trimStart()
+                val rawPrevText = source[i].text
+                val endsWithSoftHyphen = rawPrevText.endsWith("\u00AD")
+                val currentEndsWithHyphen = LINE_END_HYPHEN.containsMatchIn(currentText)
+                val nextLine = source[i + 1]
+                val nextTrimmed = nextLine.text.trimStart()
                 val nextStartsLower = nextTrimmed.firstOrNull()?.isLowerCase() == true
-                val shouldJoin = source[i].text.endsWith("\u00AD") ||
-                    (currentEndsWithHyphen && nextStartsLower)
+                val shouldJoin = endsWithSoftHyphen || (currentEndsWithHyphen && nextStartsLower)
                 if (!shouldJoin) break
 
-                // line.text already has soft hyphens removed at the top of the loop.
-                val base = if (endsWithSoftHyphen) line.text else line.text.replace(TRAILING_HYPHEN, "")
-                line = line.copy(
-                    text = base + nextTrimmed,
-                    box = line.box.union(source[i + 1].box),
-                )
+                // currentText already has soft hyphens removed.
+                val base = if (endsWithSoftHyphen) currentText else currentText.replace(TRAILING_HYPHEN, "")
+                val nextCleaned = nextTrimmed.replace("\u00AD", "")
+                currentText = base + nextCleaned
+
+                // Keep separate segment boxes for the stacked lines (never union vertically).
+                val nextSegments = segmentsOf(nextLine).map { seg ->
+                    seg.copy(text = seg.text.replace("\u00AD", ""))
+                }
+                val updatedPrevSegments = if (currentSegments.isNotEmpty()) {
+                    val lastIdx = currentSegments.lastIndex
+                    val lastSeg = currentSegments[lastIdx]
+                    val stripped = if (endsWithSoftHyphen) {
+                        lastSeg.text.replace("\u00AD", "")
+                    } else {
+                        lastSeg.text.replace("\u00AD", "").replace(TRAILING_HYPHEN, "")
+                    }
+                    currentSegments.dropLast(1) + lastSeg.copy(text = stripped)
+                } else {
+                    emptyList()
+                }
+                currentSegments = updatedPrevSegments + nextSegments
+
+                val nextWords = nextLine.safeWords()
+                currentWords = currentWords + nextWords
+
                 merges += 1
                 i += 1
             }
             if (merges > 0) changed += merges
-            out += line
+            out += source[i - merges].copy(
+                text = currentText,
+                // Keep the primary anchor box (first line's height) instead of a double-tall union.
+                box = source[i - merges].box,
+                words = currentWords,
+                segments = currentSegments,
+            )
             i += 1
         }
         return LineTransformResult(out, changed)
+    }
+
+    private fun segmentsOf(line: OcrLine): List<OcrSegment> {
+        val existing = line.safeSegments()
+        if (existing.isNotEmpty()) return existing
+        return listOf(
+            OcrSegment(
+                id = "${line.id}-s0",
+                text = line.text,
+                box = line.box,
+                words = line.safeWords(),
+            ),
+        )
+    }
+
+    /**
+     * Updates a line's text while keeping its original ID and box. When whitespace-delimited
+     * word counts still match, child word/segment texts are updated in-place to preserve
+     * per-word coordinates.
+     */
+    internal fun updateLinePreservingGeometry(old: OcrLine, newText: String): OcrLine {
+        if (old.text == newText) return old
+        val oldWords = old.safeWords()
+        val updatedWords = if (oldWords.isNotEmpty()) {
+            val tokens = newText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            if (tokens.size == oldWords.size) {
+                oldWords.mapIndexed { idx, w -> w.copy(text = tokens[idx]) }
+            } else {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val oldSegments = old.safeSegments()
+        val updatedSegments = when {
+            oldSegments.size == 1 -> listOf(
+                oldSegments[0].copy(text = newText, words = updatedWords),
+            )
+            oldSegments.size > 1 && updatedWords.isNotEmpty() -> {
+                var cursor = 0
+                oldSegments.map { seg ->
+                    val segWordCount = seg.safeWords().size
+                    if (segWordCount > 0 && cursor + segWordCount <= updatedWords.size) {
+                        val slice = updatedWords.subList(cursor, cursor + segWordCount)
+                        cursor += segWordCount
+                        seg.copy(text = slice.joinToString(" ") { it.text }, words = slice)
+                    } else {
+                        seg
+                    }
+                }
+            }
+            else -> emptyList()
+        }
+        return old.copy(
+            text = newText,
+            words = updatedWords,
+            segments = updatedSegments,
+        )
     }
 
     // ---------------------------------------------------------------------
@@ -261,8 +373,12 @@ object CleanupEngine {
                 var localChanges = 0
                 lines = lines.map { line ->
                     val next = applyRecipeToString(line.text, recipe)
-                    if (next != line.text) localChanges += 1
-                    line.copy(text = next)
+                    if (next != line.text) {
+                        localChanges += 1
+                        updateLinePreservingGeometry(line, next)
+                    } else {
+                        line
+                    }
                 }
                 if (localChanges > 0) {
                     changed = true
@@ -274,11 +390,12 @@ object CleanupEngine {
     }
 
     /**
-     * Maps a changed whole-page text back to OCR lines.
+     * Maps a changed whole-page text back to OCR lines using LCS sequence alignment.
      *
-     * Same line count: boxes stay with their original lines.
-     * Different line count (heavy merge/split): positions are no longer trusted,
-     * so the page is marked for graceful single-column fallback layout.
+     * Untouched lines retain their exact original IDs, boxes, words, and segments.
+     * Edited lines paired within a diff hunk retain their original line box.
+     * Newly inserted lines receive an interpolated box between neighboring anchors
+     * rather than wiping out every box on the page.
      */
     fun remapLines(
         pageIndex: Int,
@@ -288,18 +405,100 @@ object CleanupEngine {
     ): Pair<List<OcrLine>, Boolean> {
         val normalized = newText.replace("\r\n", "\n").replace('\r', '\n')
         val parts = if (normalized.isEmpty()) emptyList() else normalized.split("\n")
+        if (parts.isEmpty()) return emptyList<OcrLine>() to false
+
         if (parts.size == oldLines.size) {
-            return oldLines.mapIndexed { i, old -> old.copy(text = parts[i]) } to alreadyFallback
+            val mapped = oldLines.mapIndexed { i, old ->
+                if (parts[i] == old.text) old else updateLinePreservingGeometry(old, parts[i])
+            }
+            return mapped to alreadyFallback
         }
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
+
+        val alignments = TextDiff.alignLines(oldLines.map { it.text }, parts)
         val tag = UUID.randomUUID().toString().take(6)
-        val newLines = parts.mapIndexed { i, text ->
-            OcrLine(id = "p$pageIndex-auto-$tag-$i", text = text, box = synthetic)
+        val newLines = ArrayList<OcrLine>(alignments.size)
+        for (i in alignments.indices) {
+            val alignment = alignments[i]
+            val oldIdx = alignment.oldIndex
+            if (oldIdx != null) {
+                val old = oldLines[oldIdx]
+                newLines += if (alignment.exactMatch) {
+                    old
+                } else {
+                    updateLinePreservingGeometry(old, alignment.text)
+                }
+            } else {
+                val interpolated = interpolateBox(alignments, oldLines, i)
+                newLines += OcrLine(
+                    id = "p$pageIndex-auto-$tag-$i",
+                    text = alignment.text,
+                    box = interpolated,
+                )
+            }
         }
-        return newLines to true
+        val needsPageFallback = newLines.none { it.box.isUsable() }
+        return newLines to needsPageFallback
     }
 
-    /** Replaces an entire page with cleaned text (for example from AI page cleanup). */
+    /** Computes a reasonable normalized box between the nearest anchored neighbors. */
+    private fun interpolateBox(
+        alignments: List<LineAlignment>,
+        oldLines: List<OcrLine>,
+        targetIndex: Int,
+    ): NormalizedBox {
+        var prevIdx: Int? = null
+        for (k in targetIndex - 1 downTo 0) {
+            val oi = alignments[k].oldIndex
+            if (oi != null && oldLines[oi].box.isUsable()) {
+                prevIdx = k
+                break
+            }
+        }
+        var nextIdx: Int? = null
+        for (k in targetIndex + 1 until alignments.size) {
+            val oi = alignments[k].oldIndex
+            if (oi != null && oldLines[oi].box.isUsable()) {
+                nextIdx = k
+                break
+            }
+        }
+
+        return when {
+            prevIdx != null && nextIdx != null -> {
+                val prevBox = oldLines[alignments[prevIdx].oldIndex!!].box
+                val nextBox = oldLines[alignments[nextIdx].oldIndex!!].box
+                val span = (nextIdx - prevIdx).toFloat().coerceAtLeast(1f)
+                val t = (targetIndex - prevIdx).toFloat() / span
+                val top = prevBox.top + (nextBox.top - prevBox.top) * t
+                val height = ((prevBox.height + nextBox.height) / 2f).coerceIn(0.012f, 0.06f)
+                NormalizedBox(
+                    left = minOf(prevBox.left, nextBox.left),
+                    top = top,
+                    right = maxOf(prevBox.right, nextBox.right),
+                    bottom = top + height,
+                ).clamped()
+            }
+            prevIdx != null -> {
+                val prevBox = oldLines[alignments[prevIdx].oldIndex!!].box
+                val step = (targetIndex - prevIdx) * maxOf(prevBox.height, 0.02f)
+                val top = (prevBox.top + step).coerceAtMost(0.96f)
+                NormalizedBox(prevBox.left, top, prevBox.right, (top + prevBox.height.coerceIn(0.012f, 0.06f))).clamped()
+            }
+            nextIdx != null -> {
+                val nextBox = oldLines[alignments[nextIdx].oldIndex!!].box
+                val step = (nextIdx - targetIndex) * maxOf(nextBox.height, 0.02f)
+                val top = (nextBox.top - step).coerceAtLeast(0.02f)
+                NormalizedBox(nextBox.left, top, nextBox.right, (top + nextBox.height.coerceIn(0.012f, 0.06f))).clamped()
+            }
+            else -> NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
+        }
+    }
+
+    /**
+     * Replaces an entire page with cleaned text (for example from AI page cleanup).
+     * Preserves edge blank lines and aligns untouched lines via LCS so existing
+     * bounding boxes remain attached to their lines.
+     */
     fun replacePageWithLines(
         page: PdfPage,
         cleanedLines: List<String>,
@@ -308,23 +507,25 @@ object CleanupEngine {
         val parts = cleanedLines
             .flatMap { it.replace("\r\n", "\n").replace('\r', '\n').split("\n") }
             .map { it.trimEnd() }
-            .dropWhile { it.isBlank() }
-            .dropLastWhile { it.isBlank() }
-        if (parts.isEmpty()) {
+        if (parts.all { it.isBlank() }) {
             return page.copy(lines = emptyList())
         }
         if (keepLayoutWhenCountMatches && parts.size == page.lines.size) {
             return page.copy(
-                lines = page.lines.mapIndexed { i, old -> old.copy(text = parts[i]) },
+                lines = page.lines.mapIndexed { i, old ->
+                    if (parts[i] == old.text) old else updateLinePreservingGeometry(old, parts[i])
+                },
             )
         }
-        val tag = UUID.randomUUID().toString().take(6)
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
+        val (remapped, needsFallback) = remapLines(
+            pageIndex = page.index,
+            oldLines = page.lines,
+            newText = parts.joinToString("\n"),
+            alreadyFallback = page.layoutFallback,
+        )
         return page.copy(
-            lines = parts.mapIndexed { i, text ->
-                OcrLine(id = "p${page.index}-clean-$tag-$i", text = text, box = synthetic)
-            },
-            layoutFallback = true,
+            lines = remapped,
+            layoutFallback = needsFallback,
         )
     }
 
@@ -336,7 +537,7 @@ object CleanupEngine {
             val lines = page.lines.map { line ->
                 if (line.id == lineId && line.text != newText) {
                     touched = true
-                    line.copy(text = newText)
+                    updateLinePreservingGeometry(line, newText)
                 } else {
                     line
                 }

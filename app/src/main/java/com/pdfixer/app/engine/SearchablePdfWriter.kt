@@ -24,9 +24,10 @@ data class PdfImagePage(
 /**
  * Small, dependency-free PDF 1.4 writer. It streams one page at a time.
  *
- * Each page draws the flattened JPEG image and then draws the cleaned text with
- * PDF text rendering mode 3 (invisible). Mode 3 keeps the text selectable and
- * searchable while the page image stays the only visible content.
+ * Each page draws the flattened JPEG image and then draws each word/segment piece
+ * with PDF text rendering mode 3 (invisible) using its own `Tm` + `Tj` matrix.
+ * Mode 3 keeps the text selectable and searchable while the page image stays the
+ * only visible content.
  */
 object SearchablePdfWriter {
 
@@ -174,6 +175,10 @@ object SearchablePdfWriter {
                     'ﬀ' -> append("ff")
                     'ﬃ' -> append("ffi")
                     'ﬄ' -> append("ffl")
+                    'ﬅ', 'ﬆ' -> append("st")
+                    'Ĳ' -> append("IJ")
+                    'ĳ' -> append("ij")
+                    '\u00AD', '\u200B', '\u200C', '\u200D', '\uFEFF' -> Unit
                     '\n', '\r', '\t' -> append(' ')
                     else -> append(c)
                 }

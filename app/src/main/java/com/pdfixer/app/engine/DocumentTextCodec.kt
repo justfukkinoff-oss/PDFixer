@@ -1,24 +1,24 @@
 package com.pdfixer.app.engine
 
-import com.pdfixer.app.domain.model.NormalizedBox
-import com.pdfixer.app.domain.model.OcrLine
 import com.pdfixer.app.domain.model.PdfPage
-import java.util.UUID
 
 /**
  * Converts all pages of a document to one editable plain text block and back.
  *
- * Page breaks are visible marker lines such as `=== PAGE 2 ===`. This lets the
- * user edit the whole document in one text box instead of one line or one page
- * at a time. When the edited text has the same number of lines on a page, the
- * OCR boxes stay in place. When a page line count changes, that page falls back
- * to a clean single-column text layer for export.
+ * Page breaks are visible marker lines such as `=== PAGE 2 ===`. When edited text
+ * is applied back, each page uses LCS sequence alignment via [CleanupEngine.remapLines]
+ * so untouched lines keep their exact original IDs and bounding boxes even when lines
+ * are inserted, deleted, or merged.
+ *
+ * When some page markers are present but do not match the total page count, sections
+ * are matched explicitly by parsed page number rather than greedily flattening and
+ * shifting lines across pages.
  *
  * Pure Kotlin, so the codec is unit tested on the JVM.
  */
 object DocumentTextCodec {
 
-    private val PAGE_MARKER = Regex("^\\s*={2,}\\s*PAGE\\s+\\d+\\s*={2,}\\s*$", RegexOption.IGNORE_CASE)
+    private val PAGE_MARKER = Regex("^\\s*={2,}\\s*PAGE\\s+(\\d+)\\s*={2,}\\s*$", RegexOption.IGNORE_CASE)
 
     fun encode(pages: List<PdfPage>): String {
         if (pages.isEmpty()) return ""
@@ -37,36 +37,51 @@ object DocumentTextCodec {
 
     fun isPageMarker(line: String): Boolean = PAGE_MARKER.matches(line)
 
-    /** Splits edited text into page sections without the marker lines. */
-    private fun splitSections(text: String): List<List<String>> {
+    private fun parseMarkerPageIndex(line: String): Int? =
+        PAGE_MARKER.matchEntire(line)?.groupValues?.getOrNull(1)?.toIntOrNull()
+
+    /** Splits edited text into page sections along with each section's optional marker page index. */
+    private fun splitKeyedSections(text: String, firstPageIndex: Int): List<Pair<Int?, List<String>>> {
         val normalized = normalizeNewlines(text)
-        val sections = ArrayList<MutableList<String>>()
-        sections += ArrayList<String>()
+        val sections = ArrayList<Pair<Int?, MutableList<String>>>()
+        sections += firstPageIndex to ArrayList<String>()
         for (line in normalized.split("\n")) {
-            if (isPageMarker(line)) {
-                sections += ArrayList<String>()
+            val markerPage = parseMarkerPageIndex(line)
+            if (markerPage != null) {
+                sections += markerPage to ArrayList<String>()
             } else {
-                sections.last().add(line)
+                sections.last().second.add(line)
             }
         }
-        return sections.map { it.toList() }
+        return sections.map { it.first to it.second.toList() }
     }
 
     /**
      * Applies edited whole-document text to the existing pages.
      *
-     * When marker lines match the page count, each section maps to its page.
-     * Without markers the lines are distributed by the original page line
-     * counts, so removing all markers still works for a full-document paste.
+     * - When marker count matches the page count, each section maps 1:1 to its page.
+     * - When all markers were removed, lines are distributed by original page line counts.
+     * - When markers are partially missing or edited, sections are matched by explicit
+     *   page number so missing/extra markers never cascade line drift across pages.
      */
     fun applyToPages(pages: List<PdfPage>, text: String): List<PdfPage> {
         if (pages.isEmpty()) return pages
-        val sections = splitSections(text)
-        val markerCount = sections.size - 1
+        val keyedSections = splitKeyedSections(text, pages.first().index)
+        val markerCount = keyedSections.size - 1
         val mapped: List<List<String>> = when {
-            markerCount > 0 && sections.size == pages.size -> sections
-            markerCount == 0 -> distribute(pages, sections.single())
-            else -> distribute(pages, sections.flatten())
+            markerCount > 0 && keyedSections.size == pages.size -> keyedSections.map { it.second }
+            markerCount == 0 -> distribute(pages, keyedSections.single().second)
+            else -> {
+                // Avoid greedy cross-page slicing when markers mismatch: match by page index
+                // and leave any unmatched page untouched.
+                val byPage = LinkedHashMap<Int, List<String>>()
+                for ((pageIndex, sectionLines) in keyedSections) {
+                    if (pageIndex != null && !byPage.containsKey(pageIndex)) {
+                        byPage[pageIndex] = sectionLines
+                    }
+                }
+                pages.map { page -> byPage[page.index] ?: page.lines.map { it.text } }
+            }
         }
         return pages.mapIndexed { position, page ->
             applyLines(page, mapped[position])
@@ -97,20 +112,20 @@ object DocumentTextCodec {
             val changed = cleaned.zip(page.lines).any { (text, line) -> text != line.text }
             if (!changed) return page
             return page.copy(
-                lines = page.lines.mapIndexed { index, old -> old.copy(text = cleaned[index]) },
+                lines = page.lines.mapIndexed { index, old ->
+                    if (cleaned[index] == old.text) old else CleanupEngine.updateLinePreservingGeometry(old, cleaned[index])
+                },
             )
         }
-        val tag = UUID.randomUUID().toString().take(6)
-        val synthetic = NormalizedBox(0.05f, 0.05f, 0.95f, 0.08f)
+        val (remapped, needsFallback) = CleanupEngine.remapLines(
+            pageIndex = page.index,
+            oldLines = page.lines,
+            newText = cleaned.joinToString("\n"),
+            alreadyFallback = page.layoutFallback,
+        )
         return page.copy(
-            lines = cleaned.mapIndexed { index, text ->
-                OcrLine(
-                    id = "p${page.index}-doc-$tag-$index",
-                    text = text,
-                    box = synthetic,
-                )
-            },
-            layoutFallback = true,
+            lines = remapped,
+            layoutFallback = needsFallback,
         )
     }
 
