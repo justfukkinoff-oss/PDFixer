@@ -22,24 +22,24 @@ jobs:
           cd /tmp/upd
           : > parts.b64
           for u in \
-            https://paste.rs/iInri \
-            https://paste.rs/wIhl5 \
-            https://paste.rs/IXXK8 \
-            https://paste.rs/q6KVs \
-            https://paste.rs/W3RNg \
-            https://paste.rs/jgzFu \
-            https://paste.rs/xwI37 \
-            https://paste.rs/2Iyp0 \
-            https://paste.rs/eoAG6 \
-            https://paste.rs/RZoU9 \
-            https://paste.rs/tBrnm \
-            https://paste.rs/r5xgB \
-            https://paste.rs/Epm3h \
-            https://paste.rs/lir9Y \
-            https://paste.rs/Zbyac \
-            https://paste.rs/5uFg5 \
-            https://paste.rs/XsTz2 \
-            https://paste.rs/Sqtvv; do
+            https://paste.rs/wyWQ7 \
+            https://paste.rs/Sz6Fh \
+            https://paste.rs/cUKym \
+            https://paste.rs/PoiCC \
+            https://paste.rs/iSplg \
+            https://paste.rs/uOKbe \
+            https://paste.rs/xfI9V \
+            https://paste.rs/57n3Y \
+            https://paste.rs/rj9vY \
+            https://paste.rs/jZ0Jp \
+            https://paste.rs/Z3oZA \
+            https://paste.rs/hvREJ \
+            https://paste.rs/0CR7w \
+            https://paste.rs/w1yo0 \
+            https://paste.rs/tr8Q9 \
+            https://paste.rs/iLF7D \
+            https://paste.rs/OWSDH \
+            https://paste.rs/2hfKw; do
             ok=0
             for i in 1 2 3 4 5; do
               if curl -fsS --max-time 30 "$u" >> parts.b64; then ok=1; break; fi
@@ -50,9 +50,10 @@ jobs:
           base64 -d parts.b64 > update.tar.xz
           tar -xJf update.tar.xz -C "$GITHUB_WORKSPACE"
           cd "$GITHUB_WORKSPACE"
-          rm -f .github/workflows/sync-update.yml
+          git checkout -- .github/workflows
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
+          git status --short | head -40
           git commit -m "feat: add reasoning levels and local GGUF text models with separate vision provider"
           git push origin HEAD:PDFixer-Pro
