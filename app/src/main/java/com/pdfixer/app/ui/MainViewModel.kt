@@ -25,7 +25,7 @@ import com.pdfixer.app.domain.model.RuleSource
 import com.pdfixer.app.domain.model.SavedRule
 import com.pdfixer.app.engine.AiImageEncoder
 import com.pdfixer.app.domain.model.SelectionInfo
-import com.pdfixer.app.engine.AiImageEncoder
+import com.pdfixer.app.engine.AutoCleanEngine
 import com.pdfixer.app.engine.CleanupEngine
 import com.pdfixer.app.engine.DocumentTextCodec
 import com.pdfixer.app.engine.FindOptions
@@ -585,14 +585,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(selection = null, selectionClearTick = it.selectionClearTick + 1) }
     }
 
-    // ---------------------------------------------------------------------
     // One-tap built-in cleanups
     // ---------------------------------------------------------------------
+
+    fun applyCleanup(action: CleanupAction) {
         if (action == CleanupAction.AUTO_CLEAN) {
             runAutoClean()
             return
         }
-    fun applyCleanup(action: CleanupAction) {
         val state = _uiState.value
         if (state.screen != AppScreen.EDITOR) return
         val outcome = CleanupEngine.applyAction(state.pages, action, null)
@@ -609,6 +609,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             immediateSave = true,
         )
     }
+
     /** Runs the offline non-LLM automated cleanup pipeline across all pages. */
     fun runAutoClean() {
         val state = _uiState.value
