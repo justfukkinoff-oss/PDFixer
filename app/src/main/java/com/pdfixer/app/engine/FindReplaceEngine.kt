@@ -62,8 +62,8 @@ object FindReplaceEngine {
     }
 
     /**
-     * Replaces all matches on the selected pages. Line count changes automatically
-     * trigger the exporter's graceful layout fallback.
+     * Replaces all matches on the selected pages. Every new word keeps the scan
+     * anchor of the word it replaces, also when the line count changes.
      */
     fun replaceInPages(
         pages: List<PdfPage>,

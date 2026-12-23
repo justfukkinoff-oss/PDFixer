@@ -136,28 +136,46 @@ class CoordinateScalingTest {
     }
 
     @Test
-    fun overlayFallsBackOnlyWhenLineBoxesAreInvalid() {
+    fun overlayNeverReflowsBrokenOrFlaggedLines() {
         val baseLine = OcrLine("l0", "one", NormalizedBox(0.1f, 0.1f, 0.9f, 0.14f))
         val flagged = PdfPage(1, "/tmp/p.jpg", 1000, 1400, 612f, 792f, listOf(baseLine), layoutFallback = true)
-        // Auto-placed boxes are real boxes, so the layout flag alone no longer forces fallback.
-        assertFalse(OverlayLayout.plan(flagged).usedFallback)
+        // The old layout flag no longer changes placement.
+        val flaggedPlan = OverlayLayout.plan(flagged)
+        assertFalse(flaggedPlan.usedFallback)
+        assertEquals(0.1f * 612f, flaggedPlan.pieces.single().left, 0.01f)
 
+        // Newlines inside a line are shown on the line box, not in a new column.
         val newlineInLine = flagged.copy(layoutFallback = false, lines = listOf(baseLine.copy(text = "one\ntwo")))
-        assertTrue(OverlayLayout.plan(newlineInLine).usedFallback)
+        val newlinePlan = OverlayLayout.plan(newlineInLine)
+        assertFalse(newlinePlan.usedFallback)
+        val newlinePiece = newlinePlan.pieces.single()
+        assertEquals("one two", newlinePiece.text)
+        assertEquals(0.1f * 612f, newlinePiece.left, 0.01f)
+        assertEquals(0.9f * 612f, newlinePiece.right, 0.01f)
 
+        // A line with no usable box is left out, never moved to a column.
         val invalidBox = flagged.copy(layoutFallback = false, lines = listOf(baseLine.copy(box = NormalizedBox(0.9f, 0.1f, 0.1f, 0.14f))))
-        assertTrue(OverlayLayout.plan(invalidBox).usedFallback)
+        val invalidPlan = OverlayLayout.plan(invalidBox)
+        assertFalse(invalidPlan.usedFallback)
+        assertTrue(invalidPlan.pieces.isEmpty())
 
+        // A merged line that owns a tall box keeps that box; no wrapping in a column.
         val giantBox = flagged.copy(
             layoutFallback = false,
             lines = listOf(baseLine.copy(box = NormalizedBox(0.05f, 0.05f, 0.95f, 0.6f))),
         )
-        assertTrue(OverlayLayout.plan(giantBox).usedFallback)
+        val giantPlan = OverlayLayout.plan(giantBox)
+        assertFalse(giantPlan.usedFallback)
+        val giantPiece = giantPlan.pieces.single()
+        assertEquals("one", giantPiece.text)
+        assertEquals(0.05f * 612f, giantPiece.left, 0.01f)
+        assertEquals(0.95f * 612f, giantPiece.right, 0.01f)
+        assertEquals((1f - 0.05f) * 792f, giantPiece.top, 0.01f)
     }
 
     @Test
-    fun overlayFallbackWrapsLongTextIntoOneColumnInsidePageMargins() {
-        val longText = "This is a long cleaned line that must wrap in the fallback column because it is much wider than the page. ".repeat(3).trim()
+    fun longTextStaysOnItsOwnBoxWithoutWrappingIntoAColumn() {
+        val longText = "This is a long cleaned line that is much wider than its box. ".repeat(3).trim()
         val page = PdfPage(
             index = 2,
             imagePath = "/tmp/page_002.jpg",
@@ -166,30 +184,25 @@ class CoordinateScalingTest {
             widthPt = 612f,
             heightPt = 792f,
             lines = listOf(
-                OcrLine("l0", longText, NormalizedBox(0.05f, 0.05f, 0.95f, 0.09f)),
-                OcrLine("l1", "Short line.", NormalizedBox(0.05f, 0.05f, 0.95f, 0.09f)),
+                OcrLine("l0", longText, NormalizedBox(0.10f, 0.20f, 0.60f, 0.23f)),
+                OcrLine("l1", "Short line.", NormalizedBox(0.10f, 0.25f, 0.40f, 0.28f)),
             ),
             layoutFallback = true,
         )
         val plan = OverlayLayout.plan(page)
 
-        assertTrue(plan.usedFallback)
-        assertTrue("Long line should wrap into more than two rows", plan.pieces.size > 2)
-        val marginX = 612f * 0.05f
-        val maxY = 792f * 0.95f
-        val minY = 792f * 0.05f
-        var previousTop = Float.MAX_VALUE
-        for (piece in plan.pieces) {
-            assertTrue(piece.text.isNotBlank())
-            assertEquals(marginX, piece.left, 0.01f)
-            assertEquals(612f - marginX, piece.right, 0.01f)
-            assertTrue(piece.top <= maxY + 0.01f)
-            assertTrue(piece.bottom >= minY)
-            assertTrue(piece.top > piece.bottom)
-            assertTrue("Fallback rows should move down the page", piece.top < previousTop)
-            previousTop = piece.top
-        }
-        assertEquals("Short line.", plan.pieces.last().text)
+        assertFalse(plan.usedFallback)
+        assertEquals(2, plan.pieces.size)
+        val first = plan.pieces[0]
+        assertEquals(0.10f * 612f, first.left, 0.01f)
+        assertEquals(0.60f * 612f, first.right, 0.01f)
+        assertEquals((1f - 0.20f) * 792f, first.top, 0.01f)
+        assertEquals((1f - 0.23f) * 792f, first.bottom, 0.01f)
+        assertEquals(longText, first.text)
+        val second = plan.pieces[1]
+        assertEquals(0.10f * 612f, second.left, 0.01f)
+        assertEquals(0.40f * 612f, second.right, 0.01f)
+        assertEquals("Short line.", second.text)
     }
 
     @Test

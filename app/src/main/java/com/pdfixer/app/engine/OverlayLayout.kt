@@ -6,8 +6,6 @@ import com.pdfixer.app.domain.model.OcrWord
 import com.pdfixer.app.domain.model.PdfPage
 import com.pdfixer.app.domain.model.PdfPoint
 import com.pdfixer.app.domain.model.PdfQuad
-import kotlin.math.max
-import kotlin.math.min
 
 /** One invisible text piece in PDF points, with a bottom-left origin. */
 data class OverlayPiece(
@@ -92,10 +90,9 @@ object PdfFontMetrics {
 /**
  * Turns cleaned lines into invisible text positions.
  *
- * Normal case: each piece uses the original OCR line box.
- * Fallback case: when boxes are missing, invalid, or text was heavily merged or
- * split, text is wrapped into one clean column inside page margins. The visual
- * page image is never changed.
+ * Every piece uses its own word or line anchor from OCR. There is no column
+ * layout and no fallback: a line without a usable anchor is left out. The
+ * visual page image is never changed.
  */
 object OverlayLayout {
 
@@ -104,54 +101,22 @@ object OverlayLayout {
         val usedFallback: Boolean,
     )
 
-    private const val FALLBACK_MARGIN = 0.05f
     private val WHITESPACE = Regex("\\s+")
 
     fun plan(page: PdfPage): OverlayPlan {
         val width = page.widthPt.takeIf { it > 1f } ?: 612f
         val height = page.heightPt.takeIf { it > 1f } ?: 792f
-        if (page.lines.none { it.text.isNotBlank() }) return OverlayPlan(emptyList(), page.layoutFallback)
+        if (page.lines.none { it.text.isNotBlank() }) return OverlayPlan(emptyList(), false)
 
-        // Redaction mode: every line stays on its original anchor. There is no
-        // column reflow and no auto-placed box. Edited text is fitted inside the
-        // original box by scaling the PDF text matrix horizontally.
-        if (page.isRedactionMode) {
-            return OverlayPlan(strictPieces(page, width, height), false)
-        }
-
-        if (!needsFallback(page, width, height)) {
-            val pieces = ArrayList<OverlayPiece>()
-            var allLinesValid = true
-            for (line in page.lines) {
-                val text = sanitize(line.text)
-                if (text.isEmpty()) continue
-                // Word boxes keep search hits and highlights on the real words,
-                // even when the line box also covers a line number and its gap.
-                val words = wordPieces(line, width, height)
-                if (words != null) {
-                    pieces += words
-                } else {
-                    val piece = linePiece(text, line, width, height)
-                    if (piece == null) {
-                        allLinesValid = false
-                        break
-                    }
-                    pieces += piece
-                }
-            }
-            if (allLinesValid && pieces.isNotEmpty()) {
-                return OverlayPlan(pieces, false)
-            }
-        }
-        return OverlayPlan(flowLayout(page, width, height), true)
-    }
-
-    /** Strict anchors for redaction mode: words when the word count matches, else the line. */
-    private fun strictPieces(page: PdfPage, width: Float, height: Float): List<OverlayPiece> {
+        // Every piece stays on its own scan anchor. There is no column layout
+        // and no auto-placed box: a line without a usable anchor is left out,
+        // so text can never be put above or below the words in the image.
         val pieces = ArrayList<OverlayPiece>()
         for (line in page.lines) {
             val text = sanitize(line.text)
             if (text.isEmpty()) continue
+            // Word anchors keep search hits, highlights, and redaction on the
+            // real word, even when the line box also covers a line number gap.
             val words = wordPieces(line, width, height)
             if (words != null) {
                 pieces += words
@@ -159,7 +124,7 @@ object OverlayLayout {
                 linePiece(text, line, width, height)?.let { pieces += it }
             }
         }
-        return pieces
+        return OverlayPlan(pieces, false)
     }
 
     /** One piece for a whole line: rotated OCR corners when present, else the line box. */
@@ -247,79 +212,6 @@ object OverlayLayout {
                     quad = axisQuad(rect.left, rect.bottom, rect.right, rect.top),
                 )
             }
-        }
-        return pieces
-    }
-
-    /**
-     * True when the line boxes cannot hold the current text at all (missing
-     * boxes, invalid sizes, or extremely squeezed text). Auto-placed boxes from
-     * [LineLayout] are real boxes and are used as they are, so the user can
-     * adjust them in the preview.
-     */
-    fun needsFallback(page: PdfPage, widthPt: Float = page.widthPt, heightPt: Float = page.heightPt): Boolean {
-        // Redaction mode uses strict anchors and never reflows a column.
-        if (page.isRedactionMode) return false
-        val nonBlank = page.lines.filter { it.text.isNotBlank() }
-        if (nonBlank.isEmpty()) return false
-        if (nonBlank.any { !it.box.isUsable() || it.text.contains('\n') || it.text.contains('\r') || it.text.contains('\t') }) {
-            return true
-        }
-        for (line in nonBlank) {
-            val box = line.box
-            // A box that covers most of the page height is almost always merged lines.
-            if (box.height > 0.35f) return true
-            val boxWidthPt = box.width * widthPt
-            val boxHeightPt = box.height * heightPt
-            val fontSize = boxHeightPt * 0.82f
-            if (fontSize < 1.5f) return true
-            val naturalWidth = PdfFontMetrics.measure(line.text.trim(), fontSize)
-            // Extremely squeezed text means lines were merged without new boxes.
-            if (naturalWidth > boxWidthPt * 2.4f) return true
-        }
-        return false
-    }
-
-    private fun flowLayout(page: PdfPage, width: Float, height: Float): List<OverlayPiece> {
-        val logicalLines = page.lines
-            .flatMap { it.text.replace("\r\n", "\n").replace('\r', '\n').split("\n") }
-            .map { sanitize(it) }
-            .filter { it.isNotEmpty() }
-        if (logicalLines.isEmpty()) return emptyList()
-
-        val marginX = width * FALLBACK_MARGIN
-        val marginY = height * FALLBACK_MARGIN
-        val usableWidth = max(20f, width - marginX * 2f)
-        val usableHeight = max(20f, height - marginY * 2f)
-
-        val validHeights = page.lines.filter { it.box.isUsable() }.map { it.box.height * height }
-        val medianHeight = validHeights.sorted().let { if (it.isEmpty()) height * 0.018f else it[it.size / 2] }
-        var fontSize = (medianHeight * 0.78f).coerceIn(7f, 18f)
-        if (fontSize <= 0f) fontSize = 11f
-        val minimumFont = 3.2f
-
-        var rows: List<String>
-        while (true) {
-            rows = logicalLines.flatMap { PdfFontMetrics.wrapText(it, fontSize, usableWidth) }
-            val advance = fontSize * 1.32f
-            if (rows.size * advance <= usableHeight || fontSize <= minimumFont) break
-            fontSize = max(minimumFont, fontSize * 0.9f)
-        }
-
-        val advance = fontSize * 1.32f
-        val textHeight = fontSize * 1.08f
-        val pieces = ArrayList<OverlayPiece>(rows.size)
-        var baselineTop = height - marginY
-        for (row in rows) {
-            if (baselineTop - textHeight < 0f) break
-            pieces += OverlayPiece(
-                text = row,
-                left = marginX,
-                right = marginX + usableWidth,
-                top = baselineTop,
-                bottom = baselineTop - textHeight,
-            )
-            baselineTop -= advance
         }
         return pieces
     }

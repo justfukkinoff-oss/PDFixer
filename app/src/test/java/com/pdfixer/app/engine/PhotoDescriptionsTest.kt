@@ -48,10 +48,11 @@ class PhotoDescriptionsTest {
         assertEquals(original.heightPx, updated.heightPx)
         assertEquals(original.widthPt, updated.widthPt, 0f)
         assertEquals(original.heightPt, updated.heightPt, 0f)
-        assertTrue(updated.layoutFallback)
+        assertFalse(updated.layoutFallback)
         assertEquals(2, updated.lines.size)
         assertTrue("Each line needs its own usable box", updated.lines.all { it.box.isUsable() })
-        assertTrue(updated.lines[1].box.top > updated.lines[0].box.top)
+        assertEquals("The OCR line keeps its exact box", original.lines[0].box, updated.lines[0].box)
+        assertTrue("The new text sits under the OCR line", updated.lines[1].box.top >= updated.lines[0].box.bottom)
         assertEquals("EXHIBIT A", updated.lines.first().text)
         assertEquals("A person standing in a room beside a table with papers.", updated.lines.last().text)
     }

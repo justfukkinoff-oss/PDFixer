@@ -97,7 +97,7 @@ class FindReplaceEngineTest {
     }
 
     @Test
-    fun regexCanDeleteAcrossLinesAndTriggersFallback() {
+    fun regexCanDeleteAcrossLinesAndStaysOnAnOldBox() {
         val pages = listOf(page(1, "foo\nbar"))
         val options = FindOptions(find = "foo\\nbar", replaceWith = "baz", matchCase = true, regex = true)
         val outcome = FindReplaceEngine.replaceInPages(pages, options)
@@ -105,19 +105,22 @@ class FindReplaceEngineTest {
         assertEquals(1, outcome.replacements)
         assertEquals(1, outcome.changedPages)
         assertEquals("baz", outcome.pages[0].text())
-        assertTrue(outcome.pages[0].layoutFallback)
+        assertFalse(outcome.pages[0].layoutFallback)
         assertEquals(1, outcome.pages[0].lines.size)
+        assertEquals("The replacement anchors to the first old word box", pages[0].lines[0].box, outcome.pages[0].lines[0].box)
     }
 
     @Test
-    fun replacementThatAddsNewlineKeepsSameCountMappingWhenLineCountStaysEqual() {
+    fun replacementThatAddsNewlineKeepsTheOldLineBoxForBothLines() {
         val pages = listOf(page(1, "Hello World"))
         val options = FindOptions(find = " ", replaceWith = "\n")
         val outcome = FindReplaceEngine.replaceInPages(pages, options)
 
         assertEquals("Hello\nWorld", outcome.pages[0].text())
-        assertTrue(outcome.pages[0].layoutFallback)
+        assertFalse(outcome.pages[0].layoutFallback)
         assertEquals(2, outcome.pages[0].lines.size)
+        assertEquals(pages[0].lines[0].box, outcome.pages[0].lines[0].box)
+        assertEquals(pages[0].lines[0].box, outcome.pages[0].lines[1].box)
     }
 
     @Test

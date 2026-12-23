@@ -10,6 +10,7 @@ import com.pdfixer.app.domain.model.OcrWord
 import com.pdfixer.app.domain.model.PdfPage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -153,28 +154,22 @@ class RedactionAnchoringTest {
     }
 
     @Test
-    fun redactionModeIsStrictAndNormalModeStillFallsBack() {
+    fun noPageModeFallsBackToAColumn() {
         val line = OcrLine(
             id = "l0",
             text = "one\ntwo",
             box = NormalizedBox(0.10f, 0.20f, 0.40f, 0.23f),
         )
-        val normal = page(listOf(line), redaction = false)
-        val strict = page(listOf(line), redaction = true)
-
-        assertTrue(OverlayLayout.needsFallback(normal))
-        val normalPlan = OverlayLayout.plan(normal)
-        assertTrue(normalPlan.usedFallback)
-        assertEquals(612f * 0.05f, normalPlan.pieces.first().left, 0.01f)
-
-        assertFalse(OverlayLayout.needsFallback(strict))
-        val strictPlan = OverlayLayout.plan(strict)
-        assertFalse(strictPlan.usedFallback)
-        val piece = strictPlan.pieces.single()
-        assertEquals(0.10f * 612f, piece.left, 0.01f)
-        assertEquals(0.40f * 612f, piece.right, 0.01f)
-        assertEquals("one two", piece.text)
-        assertNotNull("Even a box without OCR corners uses the full Tm path", piece.quad)
+        // Every page is strict now, with or without the old redaction flag.
+        for (redaction in listOf(false, true)) {
+            val plan = OverlayLayout.plan(page(listOf(line), redaction = redaction))
+            assertFalse(plan.usedFallback)
+            val piece = plan.pieces.single()
+            assertEquals(0.10f * 612f, piece.left, 0.01f)
+            assertEquals(0.40f * 612f, piece.right, 0.01f)
+            assertEquals("one two", piece.text)
+            assertNotNull("Even a box without OCR corners uses the full Tm path", piece.quad)
+        }
     }
 
     @Test
@@ -189,17 +184,22 @@ class RedactionAnchoringTest {
         assertEquals(first.box, result.lines[0].box)
         assertEquals(quad, result.lines[0].quad)
         assertEquals(second.box, result.lines[1].box)
-        assertEquals("Extra lines reuse the last original anchor", second.box, result.lines[2].box)
+        // A line with no OCR word is stacked under the last anchored line, never
+        // moved above it or spread over the page.
+        val added = result.lines[2]
+        assertTrue(added.box.isUsable())
+        assertTrue("New line sits under the old anchors", added.box.top >= second.box.bottom - 0.0001f)
+        assertNotEquals(first.box, added.box)
         assertFalse(result.layoutFallback)
 
-        // Same line count keeps the original line objects (with words) in place.
+        // Same line count keeps the original line anchors in place.
         val sameCount = DocumentTextCodec.applyToPages(listOf(redactionPage), "Alpha\nBeta edited").single()
         assertEquals(listOf("Alpha", "Beta edited"), sameCount.lines.map { it.text })
         assertEquals(first.cornerPoints, sameCount.lines[0].cornerPoints)
         assertEquals(second.box, sameCount.lines[1].box)
         assertFalse(sameCount.layoutFallback)
 
-        // Clearing the page never marks it for column fallback in redaction mode.
+        // Clearing the page never marks it for fallback.
         val cleared = DocumentTextCodec.applyToPages(listOf(redactionPage), "").single()
         assertFalse(cleared.layoutFallback)
         assertTrue(cleared.lines.all { it.text.isBlank() })
@@ -221,57 +221,66 @@ class RedactionAnchoringTest {
         assertEquals(old[0].box, strict.first[0].box)
         assertEquals(quad, strict.first[0].quad)
         assertEquals(old[1].box, strict.first[1].box)
-        assertEquals(old[1].box, strict.first[2].box)
-        assertFalse("Strict remap does not request fallback", strict.second)
+        assertTrue("The new line sits under the old anchors", strict.first[2].box.top >= old[1].box.bottom - 0.0001f)
+        assertFalse("No remap asks for fallback", strict.second)
 
         val normal = CleanupEngine.remapLines(1, old, "First\nSecond\nThird", false, isRedactionMode = false)
-        assertTrue("Normal remap still marks fallback", normal.second)
+        assertEquals(strict.first, normal.first)
+        assertFalse(normal.second)
 
         val redactionPage = page(old, redaction = true)
         val replaced = CleanupEngine.replacePageWithLines(redactionPage, listOf("Only one line"))
         assertEquals(1, replaced.lines.size)
-        assertEquals(old[0].box, replaced.lines[0].box)
-        assertEquals(quad, replaced.lines[0].quad)
+        assertEquals("Only one line", replaced.lines[0].text)
+        val box = replaced.lines[0].box
+        val oldTop = minOf(old[0].box.top, old[1].box.top)
+        val oldLeft = minOf(old[0].box.left, old[1].box.left)
+        val oldRight = maxOf(old[0].box.right, old[1].box.right)
+        assertTrue("Anchor stays on the old text area", box.left >= oldLeft - 0.001f)
+        assertTrue(box.right <= oldRight + 0.001f)
+        assertTrue(box.top >= oldTop - 0.001f)
+        assertTrue(box.bottom <= old[1].box.bottom + 0.001f)
         assertFalse(replaced.layoutFallback)
     }
 
     @Test
-    fun hyphenJoinDoesNotMergeLinesInRedactionMode() {
+    fun hyphenJoinKeepsTheMergedWordOnTheTwoOldBoxes() {
         val lines = listOf(
             OcrLine("a", "co-", NormalizedBox(0.10f, 0.20f, 0.20f, 0.222f)),
             OcrLine("b", "operate", NormalizedBox(0.10f, 0.24f, 0.30f, 0.262f)),
         )
-        val strictPage = page(lines, redaction = true)
-        val strict = CleanupEngine.applyAction(listOf(strictPage), CleanupAction.FIX_LINE_BREAK_HYPHENS).pages.single()
-        assertEquals(2, strict.lines.size)
-        assertEquals(lines.map { it.box }, strict.lines.map { it.box })
-        assertEquals("co-", strict.lines[0].text)
-
-        val normal = CleanupEngine.applyAction(listOf(page(lines)), CleanupAction.FIX_LINE_BREAK_HYPHENS).pages.single()
-        assertEquals(1, normal.lines.size)
-        assertTrue(normal.lines[0].text.contains("cooperate") || normal.lines[0].text.contains("co-") || normal.lines[0].text.contains("cooperate"))
+        for (redaction in listOf(false, true)) {
+            val merged = CleanupEngine.applyAction(
+                listOf(page(lines, redaction = redaction)),
+                CleanupAction.FIX_LINE_BREAK_HYPHENS,
+            ).pages.single()
+            assertEquals(1, merged.lines.size)
+            assertEquals("cooperate", merged.lines[0].text)
+            // The joined word spans the two word boxes in the image, not a new column.
+            assertEquals(0.10f, merged.lines[0].box.left, 0.001f)
+            assertEquals(0.30f, merged.lines[0].box.right, 0.001f)
+            assertEquals(0.20f, merged.lines[0].box.top, 0.001f)
+            assertEquals(0.262f, merged.lines[0].box.bottom, 0.001f)
+        }
     }
 
     @Test
-    fun alignBoxesDoesNotPileNewLinesAboveAnchors() {
-        val old = (0 until 33).map { i ->
-            val top = 0.10f + i * 0.02f
-            OcrLine("old$i", "Old line $i", NormalizedBox(0.10f, top, 0.90f, top + 0.016f))
+    fun addedLinesStackUnderTheAnchorsAndNeverPileAboveThem() {
+        val old = (0 until 6).map { i ->
+            val top = 0.10f + i * 0.05f
+            OcrLine("old$i", "Alpha ${('A' + i)}", NormalizedBox(0.10f, top, 0.90f, top + 0.016f))
         }
-        val newTexts = (0 until 24).map { "Brand new line $it" } + (0 until 3).map { "Old line $it" }
-        val boxes = LineLayout.alignBoxes(old, newTexts)
-        assertEquals(27, boxes.size)
+        val newTexts = listOf("Alpha A", "Zulu Yankee Xray", "Alpha B", "Alpha C", "Alpha D", "Alpha E", "Alpha F")
+        val lines = AnchorAligner.applyToLines(old, newTexts, pageIndex = 1, idPrefix = "a")
 
-        val lines = boxes.mapIndexed { index, box -> OcrLine("n$index", newTexts[index], box) }
-        assertFalse("No top pile after alignment", LineLayout.looksPiled(lines))
-        for (index in 0 until boxes.lastIndex) {
-            assertTrue(
-                "Boxes must not overlap: ${boxes[index]} vs ${boxes[index + 1]}",
-                boxes[index].bottom <= boxes[index + 1].top + 0.0005f,
-            )
-        }
-        assertTrue(boxes.first().top >= 0.09f)
-        assertTrue(boxes.last().bottom <= 0.76f)
+        assertEquals(newTexts.size, lines.size)
+        assertEquals(old[0].box, lines[0].box)
+        for (index in 1..5) assertEquals(old[index].box, lines[index + 1].box)
+        val added = lines[1]
+        assertTrue(added.box.isUsable())
+        assertTrue("New line sits under every anchored line", added.box.top >= old.last().box.bottom - 0.0001f)
+        assertTrue("No line is placed above the first anchor", lines.all { it.box.top >= old[0].box.top - 0.0001f })
+        assertFalse(LineLayout.looksPiled(lines))
     }
 
     @Test

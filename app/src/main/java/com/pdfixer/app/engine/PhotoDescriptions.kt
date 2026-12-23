@@ -26,9 +26,9 @@ object PhotoDescriptions {
 
     /**
      * Appends [description] below any existing text on [page] as editable text
-     * lines. Every line gets its own box, like OCR lines, so the preview shows
-     * real shaded boxes that can be adjusted. Returns the same page when the
-     * description is blank.
+     * lines. Existing OCR words keep their exact boxes. The new description text
+     * has no word in the scan, so it is stacked under the last OCR anchor.
+     * Returns the same page when the description is blank.
      */
     fun apply(page: PdfPage, description: String): PdfPage {
         val lines = description
@@ -40,16 +40,13 @@ object PhotoDescriptions {
             .dropLastWhile { it.isBlank() }
         if (lines.isEmpty()) return page
 
-        val placed = LineLayout.autoPlaced(
-            oldLines = page.lines,
-            texts = page.lines.map { it.text } + lines,
-            pageIndex = page.index,
+        // Existing OCR lines keep their anchors. The new description text has
+        // no word in the scan, so the aligner stacks it under the last line.
+        val placed = AnchorAligner.applyToPage(
+            page = page,
+            newLines = page.lines.map { it.text } + lines,
             idPrefix = "desc",
-            isRedactionMode = page.isRedactionMode,
         )
-        return page.copy(
-            lines = placed,
-            layoutFallback = if (page.isRedactionMode) page.layoutFallback else true,
-        )
+        return page.copy(lines = placed, layoutFallback = page.layoutFallback)
     }
 }

@@ -914,7 +914,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (state.importing || state.aiRunning) return
         if (dxNorm == 0f && dyNorm == 0f) return
         val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
-        if (page.isRedactionMode) return
         val line = page.lines.firstOrNull { it.id == lineId } ?: return
         val updatedLine = if (line.hasCorners) {
             when (mode) {
@@ -964,59 +963,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastTypingKey = null
         lastTypingAt = 0L
         scheduleDraftSave(immediate = true)
-    }
-
-    /** Spreads the page's text boxes again over the page text area. */
-    fun resetPageBoxes(pageIndex: Int) {
-        val state = _uiState.value
-        if (state.importing || state.aiRunning) return
-        val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
-        if (page.lines.isEmpty()) return
-        if (page.isRedactionMode) {
-            postMessage("Redaction mode is on. Boxes are locked to the scan.")
-            return
-        }
-        pushUndo(null)
-        val newLines = LineLayout.spread(page.lines, page.lines.map { it.text }, page.index, "reset")
-        val newPages = state.pages.map { if (it.index == pageIndex) it.copy(lines = newLines, layoutFallback = true) else it }
-        _uiState.update {
-            it.copy(
-                pages = newPages,
-                canUndo = undoStack.isNotEmpty(),
-                canRedo = false,
-            )
-        }
-        scheduleDraftSave(immediate = true)
-        postMessage("Page ${page.index} boxes reset.")
-    }
-
-    /**
-     * Turns redaction anchoring on or off for one page. When on, boxes never
-     * move: text edits stay inside the original OCR box and the exporter never
-     * falls back to a single-column layout.
-     */
-    fun setPageRedactionMode(pageIndex: Int, enabled: Boolean) {
-        val state = _uiState.value
-        if (state.importing || state.aiRunning) return
-        val page = state.pages.firstOrNull { it.index == pageIndex } ?: return
-        if (page.isRedactionMode == enabled) return
-        pushUndo(null)
-        val newPages = state.pages.map { if (it.index == pageIndex) it.copy(isRedactionMode = enabled) else it }
-        _uiState.update {
-            it.copy(
-                pages = newPages,
-                canUndo = undoStack.isNotEmpty(),
-                canRedo = false,
-            )
-        }
-        scheduleDraftSave(immediate = true)
-        postMessage(
-            if (enabled) {
-                "Redaction mode on: boxes on page ${page.index} are locked to the scan."
-            } else {
-                "Redaction mode off for page ${page.index}."
-            },
-        )
     }
 
     fun suggestedExportName(format: ExportFormat): String {

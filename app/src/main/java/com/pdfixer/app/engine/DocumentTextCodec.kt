@@ -7,9 +7,8 @@ import com.pdfixer.app.domain.model.PdfPage
  *
  * Page breaks are visible marker lines such as `=== PAGE 2 ===`. This lets the
  * user edit the whole document in one text box instead of one line or one page
- * at a time. When the edited text has the same number of lines on a page, the
- * OCR boxes stay in place. When a page line count changes, that page gets
- * auto-placed boxes (see [LineLayout]) that the user can adjust in the preview.
+ * at a time. Edited text never moves OCR anchors: [AnchorAligner] keeps every
+ * word on the scan word it replaces, also when the line count changes.
  *
  * The section helpers at the bottom let AI fixes stream corrected text page by
  * page into the editor, so a stopped or failed call keeps everything that was
@@ -93,40 +92,11 @@ object DocumentTextCodec {
 
     private fun applyLines(page: PdfPage, lines: List<String>): PdfPage {
         val cleaned = lines.map { it.trimEnd() }
-        if (cleaned.size == page.lines.size) {
-            val changed = cleaned.zip(page.lines).any { (text, line) -> text != line.text }
-            if (!changed) return page
-            // Same line count: every box, quad, and word anchor stays in place.
-            return page.copy(
-                lines = page.lines.mapIndexed { index, old ->
-                    if (old.text == cleaned[index]) old else old.copy(text = cleaned[index])
-                },
-            )
-        }
-        if (cleaned.isEmpty()) {
-            // Every line was removed (for example a page that held only a header).
-            if (page.lines.isEmpty()) return page
-            if (page.isRedactionMode) return page.copy(lines = emptyList())
-            return page.copy(lines = emptyList(), layoutFallback = true)
-        }
-        if (page.isRedactionMode) {
-            // Strict anchoring: never fall back to auto-placed or column boxes.
-            val anchored = LineLayout.autoPlaced(
-                oldLines = page.lines,
-                texts = cleaned,
-                pageIndex = page.index,
-                idPrefix = "doc",
-                isRedactionMode = true,
-            )
-            return page.copy(lines = anchored)
-        }
-        // Keep the old box of every line that still matches, so removed headers
-        // do not pull the remaining text to the top of the page.
-        val newLines = LineLayout.autoPlaced(page.lines, cleaned, page.index, "doc")
-        return page.copy(
-            lines = newLines,
-            layoutFallback = true,
-        )
+        if (cleaned == page.lines.map { it.text }) return page
+        // Every word stays on its scan anchor. Line count changes, rewritten
+        // lines, and OCR garbage edits never move or re-lay out a box.
+        val anchored = AnchorAligner.applyToPage(page, cleaned, "doc")
+        return page.copy(lines = anchored)
     }
 
     /**

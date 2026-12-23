@@ -44,7 +44,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -167,7 +166,7 @@ fun BoxPreviewScreen(
                     )
                     Spacer(Modifier.width(7.dp))
                     Text(
-                        text = "Shaded boxes show where the text sits for search, highlight, and redaction. Pinch or use + and − to zoom. Tap a box to select it. Drag a box to move it, or drag the corner dot to change its height. Rotated scans keep their tilt. Turn on Redaction mode to lock boxes to the scan.",
+                        text = "Shaded boxes show where each word sits in the scan for search, highlight, and redaction. Text edits keep every word on its own scan box. Pinch or use + and − to zoom. Tap a box to select a word or line, drag it to adjust it, or drag the corner dot to change its height.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
@@ -258,7 +257,6 @@ fun BoxPreviewScreen(
                             pageIndex = page.index,
                             lines = page.lines,
                             selectedLineId = selectedLineId,
-                            locked = page.isRedactionMode,
                             onSelect = { selectedLineId = it },
                             onDrag = { lineId, mode, dxNorm, dyNorm ->
                                 viewModel.dragLineBox(page.index, lineId, mode, dxNorm, dyNorm)
@@ -338,40 +336,6 @@ fun BoxPreviewScreen(
                         ) {
                             Icon(Icons.Rounded.KeyboardArrowRight, contentDescription = "Next page")
                         }
-                        TextButton(
-                            onClick = {
-                                selectedLineId = null
-                                viewModel.resetPageBoxes(page.index)
-                            },
-                            enabled = !page.isRedactionMode,
-                        ) {
-                            Text("Reset page")
-                        }
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Redaction mode",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (page.isRedactionMode) {
-                                    "Boxes are locked to the scan. Edits stay in the original box."
-                                } else {
-                                    "Lock every box to its scan position for redaction."
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Switch(
-                            checked = page.isRedactionMode,
-                            onCheckedChange = { viewModel.setPageRedactionMode(page.index, it) },
-                        )
                     }
                     Button(
                         onClick = onExport,
@@ -445,7 +409,6 @@ private fun BoxOverlay(
     pageIndex: Int,
     lines: List<OcrLine>,
     selectedLineId: String?,
-    locked: Boolean,
     onSelect: (String?) -> Unit,
     onDrag: (lineId: String, mode: BoxDragMode, dxNorm: Float, dyNorm: Float) -> Unit,
     onDragEnd: () -> Unit,
@@ -454,7 +417,6 @@ private fun BoxOverlay(
     val boxes = remember(lines) { lines.filter { it.text.isNotBlank() } }
     val boxesState = rememberUpdatedState(boxes)
     val selectionState = rememberUpdatedState(selectedLineId)
-    val lockedState = rememberUpdatedState(locked)
     val onSelectState = rememberUpdatedState(onSelect)
     val onDragState = rememberUpdatedState(onDrag)
     val onDragEndState = rememberUpdatedState(onDragEnd)
@@ -486,10 +448,6 @@ private fun BoxOverlay(
                 detectDragGestures(
                     onDragStart = { start ->
                         if (size.width <= 0 || size.height <= 0) return@detectDragGestures
-                        if (lockedState.value) {
-                            dragLineId = null
-                            return@detectDragGestures
-                        }
                         val width = size.width.toFloat()
                         val height = size.height.toFloat()
                         val list = boxesState.value
@@ -521,7 +479,6 @@ private fun BoxOverlay(
                     onDrag = { change, dragAmount ->
                         change.consume()
                         val id = dragLineState.value ?: return@detectDragGestures
-                        if (lockedState.value) return@detectDragGestures
                         if (size.width <= 0 || size.height <= 0) return@detectDragGestures
                         onDragState.value(
                             id,

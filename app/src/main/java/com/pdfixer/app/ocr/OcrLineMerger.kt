@@ -29,13 +29,12 @@ object OcrLineMerger {
     private const val MEDIUM_GAP = 0.12f
 
     /**
-     * Joins raw OCR fragments into visual rows. When [isRedactionMode] is true
-     * the merge is skipped, so every fragment keeps its exact coordinates and
-     * reading order.
+     * Joins raw OCR fragments into visual rows. Word boxes and corners are kept
+     * on every fragment, so edits stay anchored word for word.
      */
-    fun merge(raw: List<OcrLine>, pageIndex: Int = 0, isRedactionMode: Boolean = false): List<OcrLine> {
+    fun merge(raw: List<OcrLine>, pageIndex: Int = 0): List<OcrLine> {
         val fragments = raw.filter { it.text.isNotBlank() }
-        if (isRedactionMode || fragments.size <= 1) return relabel(fragments, pageIndex)
+        if (fragments.size <= 1) return relabel(fragments, pageIndex)
 
         data class Row(val items: MutableList<OcrLine>, var centerY: Float, var height: Float)
 

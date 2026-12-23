@@ -16,6 +16,13 @@ class CleanupEngineTest {
     private fun line(id: String, text: String, top: Float): OcrLine =
         OcrLine(id = id, text = text, box = NormalizedBox(0.1f, top, 0.9f, top + 0.04f))
 
+    private fun union(a: NormalizedBox, b: NormalizedBox): NormalizedBox = NormalizedBox(
+        left = minOf(a.left, b.left),
+        top = minOf(a.top, b.top),
+        right = maxOf(a.right, b.right),
+        bottom = maxOf(a.bottom, b.bottom),
+    )
+
     private fun page(index: Int = 1, vararg texts: String, fallback: Boolean = false): PdfPage =
         PdfPage(
             index = index,
@@ -107,7 +114,7 @@ class CleanupEngineTest {
     }
 
     @Test
-    fun crossLineRuleThatMergesLinesMarksLayoutFallback() {
+    fun crossLineRuleThatMergesLinesKeepsTheOldBoxes() {
         val source = page(1, "Hello", "World", "Again")
         val recipe = RuleRecipe(
             title = "Join greeting",
@@ -117,10 +124,14 @@ class CleanupEngineTest {
             source = RuleSource.OFFLINE,
         )
         val outcome = CleanupEngine.applyRecipes(listOf(source), listOf(recipe))
+        val lines = outcome.pages[0].lines
 
         assertEquals("Hello World\nAgain", outcome.pages[0].text())
-        assertTrue(outcome.pages[0].layoutFallback)
-        assertEquals(2, outcome.pages[0].lines.size)
+        assertFalse(outcome.pages[0].layoutFallback)
+        assertEquals(2, lines.size)
+        // The joined line covers the two old line boxes; the next line keeps its own box.
+        assertEquals(union(source.lines[0].box, source.lines[1].box), lines[0].box)
+        assertEquals(source.lines[2].box, lines[1].box)
         assertEquals(1, outcome.changedPages)
         assertEquals(1, outcome.replacements)
     }
@@ -192,8 +203,9 @@ class CleanupEngineTest {
         assertEquals(source.lines.map { it.box }, sameCount.lines.map { it.box })
 
         val merged = CleanupEngine.replacePageWithLines(source, listOf("one two"))
-        assertTrue(merged.layoutFallback)
+        assertFalse(merged.layoutFallback)
         assertEquals(listOf("one two"), merged.lines.map { it.text })
+        assertEquals(union(source.lines[0].box, source.lines[1].box), merged.lines[0].box)
 
         val cleared = CleanupEngine.replacePageWithLines(source, listOf("  ", ""))
         assertTrue(cleared.lines.isEmpty())

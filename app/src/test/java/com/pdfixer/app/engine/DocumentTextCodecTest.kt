@@ -51,14 +51,21 @@ class DocumentTextCodecTest {
     }
 
     @Test
-    fun addingALineMarksThatPageForFallbackLayout() {
+    fun addingALineKeepsOldBoxesAndStacksTheNewLineUnderThem() {
         val pages = listOf(page(1, listOf("1 FIRST", "2 SECOND")))
         val edited = "1 FIRST\n1A NEW LINE\n2 SECOND"
 
         val decoded = DocumentTextCodec.applyToPages(pages, edited)
+        val lines = decoded.single().lines
 
-        assertTrue(decoded.single().layoutFallback)
-        assertEquals(listOf("1 FIRST", "1A NEW LINE", "2 SECOND"), decoded.single().lines.map { it.text })
+        assertFalse(decoded.single().layoutFallback)
+        assertEquals(listOf("1 FIRST", "1A NEW LINE", "2 SECOND"), lines.map { it.text })
+        // Existing OCR lines stay on their exact scan boxes.
+        assertEquals(pages.single().lines[0].box, lines[0].box)
+        assertEquals(pages.single().lines[1].box, lines[2].box)
+        // The added line has no scan word, so it sits under all anchored lines.
+        assertTrue(lines[1].box.isUsable())
+        assertTrue(lines[1].box.top >= lines[2].box.bottom - 0.0001f)
     }
 
     @Test
@@ -193,7 +200,7 @@ class DocumentTextCodecTest {
         assertEquals(listOf("Body line one", "Body line two"), lines.map { it.text })
         assertEquals(original.lines[1].box, lines[0].box)
         assertEquals(original.lines[2].box, lines[1].box)
-        assertTrue(decoded.single().layoutFallback)
+        assertFalse(decoded.single().layoutFallback)
 
         val plan = OverlayLayout.plan(decoded.single())
         assertFalse(plan.usedFallback)

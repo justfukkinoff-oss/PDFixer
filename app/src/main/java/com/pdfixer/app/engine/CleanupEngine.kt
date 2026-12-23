@@ -148,49 +148,30 @@ object CleanupEngine {
 
     private fun mapEachLine(page: PdfPage, transform: (String) -> String): LineTransformResult {
         var changed = 0
-        val lines = page.lines.map { line ->
+        val lines = ArrayList<OcrLine>(page.lines.size)
+        page.lines.forEachIndexed { index, line ->
             val next = transform(line.text)
-            if (next != line.text) changed += 1
-            line.copy(text = next)
+            if (next == line.text) {
+                lines += line
+            } else {
+                changed += 1
+                // The words stay on their scan anchors; only the text changes.
+                lines += AnchorAligner.editLine(page.index, line, next, "fix$index")
+            }
         }
         return LineTransformResult(lines, changed)
     }
 
     private fun joinHyphenatedLines(page: PdfPage): LineTransformResult {
-        // Redaction mode never merges lines, because a merge changes the box.
-        if (page.isRedactionMode) return mapEachLine(page) { it.replace("\u00AD", "") }
-        val source = page.lines
-        val out = ArrayList<OcrLine>(source.size)
-        var changed = 0
-        var i = 0
-        while (i < source.size) {
-            var line = source[i].copy(text = source[i].text.replace("\u00AD", ""))
-            var merges = 0
-            while (i + 1 < source.size) {
-                val endsWithSoftHyphen = source[i].text.endsWith("\u00AD")
-                val currentEndsWithHyphen = LINE_END_HYPHEN.containsMatchIn(line.text)
-                val nextTrimmed = source[i + 1].text.trimStart()
-                val nextStartsLower = nextTrimmed.firstOrNull()?.isLowerCase() == true
-                val shouldJoin = source[i].text.endsWith("\u00AD") ||
-                    (currentEndsWithHyphen && nextStartsLower)
-                if (!shouldJoin) break
-
-                // line.text already has soft hyphens removed at the top of the loop.
-                val base = if (endsWithSoftHyphen) line.text else line.text.replace(TRAILING_HYPHEN, "")
-                line = line.copy(
-                    text = base + nextTrimmed,
-                    box = line.box.union(source[i + 1].box),
-                    // Joined lines cover two rows, so old word boxes no longer fit.
-                    words = emptyList(),
-                )
-                merges += 1
-                i += 1
-            }
-            if (merges > 0) changed += merges
-            out += line
-            i += 1
+        if (page.lines.isEmpty()) return LineTransformResult(page.lines, 0)
+        val joined = fixLineBreakHyphens(page.text())
+        val parts = joined.split("\n")
+        if (parts.size == page.lines.size) {
+            return mapEachLine(page) { it.replace("\u00AD", "") }
         }
-        return LineTransformResult(out, changed)
+        // Joined words keep the anchors of the words they were made from.
+        val lines = AnchorAligner.applyToLines(page.lines, parts, page.index, "hyph")
+        return LineTransformResult(lines, page.lines.size - lines.size)
     }
 
     // ---------------------------------------------------------------------
@@ -263,11 +244,17 @@ object CleanupEngine {
                 fallback = remapped.second
             } else {
                 var localChanges = 0
-                lines = lines.map { line ->
+                val nextLines = ArrayList<OcrLine>(lines.size)
+                lines.forEachIndexed { index, line ->
                     val next = applyRecipeToString(line.text, recipe)
-                    if (next != line.text) localChanges += 1
-                    line.copy(text = next)
+                    if (next == line.text) {
+                        nextLines += line
+                    } else {
+                        localChanges += 1
+                        nextLines += AnchorAligner.editLine(page.index, line, next, "rule$index")
+                    }
                 }
+                lines = nextLines
                 if (localChanges > 0) {
                     changed = true
                     replacements += localChanges
@@ -278,38 +265,29 @@ object CleanupEngine {
     }
 
     /**
-     * Maps a changed whole-page text back to OCR lines.
+     * Maps a changed whole-page text back to the OCR lines.
      *
-     * Same line count: boxes stay with their original lines.
-     * Different line count (heavy merge/split): positions are no longer trusted,
-     * so the page is marked for graceful single-column fallback layout.
+     * Every new word keeps the scan anchor of the word it edits or replaces.
+     * The line count can change freely; no box is ever moved to a new layout.
      */
     fun remapLines(
         pageIndex: Int,
         oldLines: List<OcrLine>,
         newText: String,
         alreadyFallback: Boolean,
-        isRedactionMode: Boolean = false,
+        @Suppress("UNUSED_PARAMETER") isRedactionMode: Boolean = false,
     ): Pair<List<OcrLine>, Boolean> {
         val normalized = newText.replace("\r\n", "\n").replace('\r', '\n')
         val parts = if (normalized.isEmpty()) emptyList() else normalized.split("\n")
-        if (parts.size == oldLines.size) {
-            return oldLines.mapIndexed { i, old -> old.copy(text = parts[i]) } to alreadyFallback
-        }
-        if (isRedactionMode) {
-            // Strict anchoring: keep the original boxes, no single-column fallback.
-            val anchored = LineLayout.autoPlaced(oldLines, parts, pageIndex, "auto", isRedactionMode = true)
-            return anchored to alreadyFallback
-        }
-        val newLines = LineLayout.autoPlaced(oldLines, parts, pageIndex, "auto")
-        return newLines to true
+        val newLines = AnchorAligner.applyToLines(oldLines, parts, pageIndex, "auto")
+        return newLines to alreadyFallback
     }
 
     /** Replaces an entire page with cleaned text (for example from AI page cleanup). */
     fun replacePageWithLines(
         page: PdfPage,
         cleanedLines: List<String>,
-        keepLayoutWhenCountMatches: Boolean = true,
+        @Suppress("UNUSED_PARAMETER") keepLayoutWhenCountMatches: Boolean = true,
     ): PdfPage {
         val parts = cleanedLines
             .flatMap { it.replace("\r\n", "\n").replace('\r', '\n').split("\n") }
@@ -319,38 +297,22 @@ object CleanupEngine {
         if (parts.isEmpty()) {
             return page.copy(lines = emptyList())
         }
-        if (keepLayoutWhenCountMatches && parts.size == page.lines.size) {
-            return page.copy(
-                lines = page.lines.mapIndexed { i, old -> old.copy(text = parts[i]) },
-            )
-        }
-        if (page.isRedactionMode) {
-            val anchored = LineLayout.autoPlaced(
-                oldLines = page.lines,
-                texts = parts,
-                pageIndex = page.index,
-                idPrefix = "clean",
-                isRedactionMode = true,
-            )
-            return page.copy(lines = anchored)
-        }
-        return page.copy(
-            lines = LineLayout.autoPlaced(page.lines, parts, page.index, "clean"),
-            layoutFallback = true,
-        )
+        // Anchors stay on the scan words. No column layout and no auto-placement.
+        return page.copy(lines = AnchorAligner.applyToPage(page, parts, "clean"))
     }
 
-    /** Replaces one line's text and keeps its box. */
+    /** Replaces one line's text and keeps its box and word anchors. */
     fun updateLineText(pages: List<PdfPage>, pageIndex: Int, lineId: String, newText: String): List<PdfPage> =
         pages.map { page ->
             if (page.index != pageIndex) return@map page
             var touched = false
-            val lines = page.lines.map { line ->
+            val lines = ArrayList<OcrLine>(page.lines.size)
+            for (line in page.lines) {
                 if (line.id == lineId && line.text != newText) {
                     touched = true
-                    line.copy(text = newText)
+                    lines += AnchorAligner.editLine(page.index, line, newText, "upd")
                 } else {
-                    line
+                    lines += line
                 }
             }
             if (touched) page.copy(lines = lines) else page

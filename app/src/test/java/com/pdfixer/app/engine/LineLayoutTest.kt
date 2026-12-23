@@ -43,13 +43,6 @@ class LineLayoutTest {
     }
 
     @Test
-    fun autoPlacedKeepsTextAndStableIds() {
-        val lines = LineLayout.autoPlaced(oldLines(3), listOf("one", "two"), pageIndex = 7, idPrefix = "doc")
-        assertEquals(listOf("one", "two"), lines.map { it.text })
-        assertEquals(listOf("p7-doc-0", "p7-doc-1"), lines.map { it.id })
-    }
-
-    @Test
     fun movingABoxKeepsItsSizeAndStaysOnThePage() {
         val box = NormalizedBox(0.1f, 0.2f, 0.5f, 0.24f)
         val moved = BoxEditor.move(box, 0.1f, -0.05f)
@@ -84,50 +77,6 @@ class LineLayoutTest {
         val huge = BoxEditor.resize(box, 5f, 5f)
         assertEquals(1f, huge.right, 0.0001f)
         assertEquals(1f, huge.bottom, 0.0001f)
-    }
-
-    @Test
-    fun removingFirstLinesKeepsTheBoxesOfTheRemainingLines() {
-        val old = oldLines(5)
-        val newTexts = listOf("Line 2", "Line 3", "Line 4")
-        val boxes = LineLayout.alignBoxes(old, newTexts)
-
-        assertEquals(3, boxes.size)
-        assertEquals(old[2].box, boxes[0])
-        assertEquals(old[3].box, boxes[1])
-        assertEquals(old[4].box, boxes[2])
-    }
-
-    @Test
-    fun newLineIsPlacedBetweenItsNeighboursWithoutMovingThem() {
-        val old = oldLines(3)
-        val boxes = LineLayout.alignBoxes(old, listOf("Line 0", "A new line", "Line 1", "Line 2"))
-
-        assertEquals(4, boxes.size)
-        assertEquals(old[0].box, boxes[0])
-        assertEquals(old[1].box, boxes[2])
-        assertEquals(old[2].box, boxes[3])
-        val inserted = boxes[1]
-        assertTrue("Inserted line should sit below Line 0", inserted.top >= old[0].box.bottom - 0.0001f)
-        assertTrue("Inserted line should sit above Line 1", inserted.bottom <= old[1].box.top + 0.0001f)
-        assertTrue(inserted.isUsable())
-    }
-
-    @Test
-    fun fullyRewrittenPageStillGetsUsableBoxes() {
-        val old = oldLines(3)
-        val boxes = LineLayout.alignBoxes(old, listOf("Completely", "different", "words", "here"))
-
-        assertEquals(4, boxes.size)
-        var previousTop = -1f
-        for (box in boxes) {
-            assertTrue(box.isUsable())
-            assertTrue(box.top > previousTop)
-            assertEquals(0.1f, box.left, 0.0001f)
-            assertEquals(0.9f, box.right, 0.0001f)
-            previousTop = box.top
-        }
-        assertTrue(LineLayout.alignBoxes(old, emptyList()).isEmpty())
     }
 
     @Test

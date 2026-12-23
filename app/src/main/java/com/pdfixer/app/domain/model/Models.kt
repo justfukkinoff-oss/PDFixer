@@ -193,11 +193,9 @@ private object NormalizedQuadContainsCheck {
  *
  * [imagePath] points to the flattened page image in app-private storage.
  * [widthPt] and [heightPt] are the PDF page dimensions in points.
- * [layoutFallback] means the original line positions are no longer reliable
- * (lines were merged or split heavily). Lines normally get new auto-placed
- * boxes; if the boxes are unusable, the exporter lays text in a clean column.
- * [isRedactionMode] locks the page to its original OCR anchors: no column
- * reflow, no line merging, and every edit stays inside its original box.
+ * [layoutFallback] and [isRedactionMode] are kept for old drafts only. Text
+ * edits always keep every word on its own OCR anchor (see AnchorAligner), so
+ * boxes never move to a new layout and the exporter never reflows a column.
  */
 data class PdfPage(
     val index: Int,
