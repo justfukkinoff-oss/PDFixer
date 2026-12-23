@@ -59,7 +59,6 @@ class CoordinateScalingTest {
         assertEquals(0.306f, sx, 0.0001f)
         assertEquals(0.264f, sy, 0.0001f)
 
-        // At 300 DPI an A4-like PDF page gives a 0.24 scale on both axes.
         val a4 = PdfRect(0f, 0f, 612f, 792f)
         val (a4x, a4y) = CoordinateMapper.bitmapToPdfScale(2550, 3300, a4.right, a4.top)
         assertEquals(0.24f, a4x, 0.0001f)
@@ -136,10 +135,11 @@ class CoordinateScalingTest {
     }
 
     @Test
-    fun overlayFallsBackWhenLayoutFlagIsSetOrLinesAreInvalid() {
+    fun overlayFallsBackPerLineInsteadOfStickyPageFlag() {
         val baseLine = OcrLine("l0", "one", NormalizedBox(0.1f, 0.1f, 0.9f, 0.14f))
         val flagged = PdfPage(1, "/tmp/p.jpg", 1000, 1400, 612f, 792f, listOf(baseLine), layoutFallback = true)
-        assertTrue(OverlayLayout.plan(flagged).usedFallback)
+        // Sticky page-wide layoutFallback no longer wipes out valid line boxes.
+        assertFalse(OverlayLayout.plan(flagged).usedFallback)
 
         val newlineInLine = flagged.copy(layoutFallback = false, lines = listOf(baseLine.copy(text = "one\ntwo")))
         assertTrue(OverlayLayout.plan(newlineInLine).usedFallback)
