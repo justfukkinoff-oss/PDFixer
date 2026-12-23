@@ -7,6 +7,8 @@ import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import com.pdfixer.app.domain.model.CoordinateMapper
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrSegment
+import com.pdfixer.app.domain.model.OcrWord
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -73,11 +75,44 @@ class MlKitOcrEngine : OcrEngine {
                     bitmapWidth = bitmap.width,
                     bitmapHeight = bitmap.height,
                 )
-                raw += OcrLine(
-                    id = "p$pageIndex-l${lineNumber++}",
+                val lineId = "p$pageIndex-l$lineNumber"
+                val words = ArrayList<OcrWord>(line.elements.size)
+                var wordIndex = 0
+                for (element in line.elements) {
+                    val wordText = element.text.trim()
+                    if (wordText.isEmpty()) continue
+                    val elementRect = element.boundingBox ?: continue
+                    val wordBox = CoordinateMapper.pixelBoxToNormalized(
+                        leftPx = elementRect.left,
+                        topPx = elementRect.top,
+                        rightPx = elementRect.right,
+                        bottomPx = elementRect.bottom,
+                        bitmapWidth = bitmap.width,
+                        bitmapHeight = bitmap.height,
+                    )
+                    // com.google.mlkit:text-recognition:16.0.1 exposes Element.confidence (Float in 0..1).
+                    val conf = element.confidence.takeIf { it.isFinite() && it in 0f..1f }
+                    words += OcrWord(
+                        id = "$lineId-w${wordIndex++}",
+                        text = wordText,
+                        box = wordBox,
+                        confidence = conf,
+                    )
+                }
+                val segment = OcrSegment(
+                    id = "$lineId-s0",
                     text = text,
                     box = box,
+                    words = words,
                 )
+                raw += OcrLine(
+                    id = lineId,
+                    text = text,
+                    box = box,
+                    words = words,
+                    segments = listOf(segment),
+                )
+                lineNumber += 1
             }
         }
         // ML Kit often returns a left column of line numbers as its own block.

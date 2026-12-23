@@ -1,6 +1,7 @@
 package com.pdfixer.app.ocr
 
 import com.pdfixer.app.domain.model.OcrLine
+import com.pdfixer.app.domain.model.OcrSegment
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -10,7 +11,8 @@ import kotlin.math.max
  * ML Kit can return the left column of line numbers as its own block. The raw
  * list then holds all numbers first and the body text later. This merger joins
  * every fragment that sits on the same visual row, so a line number and its
- * text stay on one line. Rows are ordered from top to bottom and fragments in a
+ * text stay on one line while preserving child [OcrSegment] and word boxes
+ * across gutter gaps. Rows are ordered from top to bottom and fragments in a
  * row are joined from left to right.
  *
  * Pure Kotlin, so the row logic is unit tested on the JVM.
@@ -30,7 +32,13 @@ object OcrLineMerger {
         val fragments = raw.filter { it.text.isNotBlank() }
         if (fragments.size <= 1) return relabel(fragments, pageIndex)
 
-        data class Row(val items: MutableList<OcrLine>, var centerY: Float, var height: Float)
+        data class Row(
+            val items: MutableList<OcrLine>,
+            /** Immutable initial centerY preserving sorted row order for early-exit scans. */
+            val anchorCenterY: Float,
+            var centerY: Float,
+            var height: Float,
+        )
 
         val rows = ArrayList<Row>()
         val sorted = fragments.sortedWith(
@@ -49,15 +57,16 @@ object OcrLineMerger {
                     match = row
                     break
                 }
-                // Rows are ordered by center, so far rows cannot match.
-                if (row.centerY < centerY - tolerance) break
+                // Early exit uses the immutable anchorCenterY so running-average
+                // updates to row.centerY cannot break sorted order assumptions.
+                if (row.anchorCenterY < centerY - tolerance * 2f) break
             }
             if (match == null) {
-                rows += Row(mutableListOf(fragment), centerY, height)
+                rows += Row(mutableListOf(fragment), centerY, centerY, height)
             } else {
                 val count = match.items.size
                 match.centerY = (match.centerY * count + centerY) / (count + 1)
-                match.height = (match.height * count + height) / (count + 1)
+                match.height = max(match.height, height)
                 match.items += fragment
             }
         }
@@ -65,8 +74,9 @@ object OcrLineMerger {
         val merged = ArrayList<OcrLine>(rows.size)
         for (row in rows) {
             val ordered = row.items.sortedBy { it.box.left }
-            var current = ordered.first()
-            for (next in ordered.drop(1)) {
+            var current = ensureSegments(ordered.first())
+            for (rawNext in ordered.drop(1)) {
+                val next = ensureSegments(rawNext)
                 val gap = next.box.left - current.box.right
                 val leftIsNumber = LINE_NUMBER.matches(current.text.trim())
                 val rightIsNumber = LINE_NUMBER.matches(next.text.trim())
@@ -77,6 +87,8 @@ object OcrLineMerger {
                     current = current.copy(
                         text = (current.text.trimEnd() + " " + next.text.trimStart()).trim(),
                         box = current.box.union(next.box),
+                        words = current.safeWords() + next.safeWords(),
+                        segments = current.safeSegments() + next.safeSegments(),
                     )
                 } else {
                     merged += current
@@ -91,8 +103,28 @@ object OcrLineMerger {
         )
     }
 
+    private fun ensureSegments(line: OcrLine): OcrLine {
+        val existingSegments = line.safeSegments()
+        if (existingSegments.isNotEmpty()) return line
+        val segment = OcrSegment(
+            id = "${line.id}-s0",
+            text = line.text,
+            box = line.box,
+            words = line.safeWords(),
+        )
+        return line.copy(segments = listOf(segment))
+    }
+
     private fun relabel(lines: List<OcrLine>, pageIndex: Int): List<OcrLine> =
         lines.mapIndexed { index, line ->
-            OcrLine(id = "p$pageIndex-m$index", text = line.text, box = line.box)
+            val ensured = ensureSegments(line)
+            OcrLine(
+                id = "p$pageIndex-m$index",
+                text = ensured.text,
+                box = ensured.box,
+                words = ensured.safeWords(),
+                segments = ensured.safeSegments(),
+                isHeaderFooter = ensured.isHeaderFooter,
+            )
         }
 }

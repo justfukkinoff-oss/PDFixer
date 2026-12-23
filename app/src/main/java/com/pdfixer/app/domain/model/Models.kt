@@ -40,20 +40,56 @@ data class NormalizedBox(
     )
 }
 
+/** One OCR word/token with its own normalized bounding box and optional confidence score. */
+data class OcrWord(
+    val id: String,
+    val text: String,
+    val box: NormalizedBox,
+    val confidence: Float? = null,
+)
+
+/**
+ * One contiguous visual fragment inside an [OcrLine].
+ * Preserves separate boxes across gutter gaps (e.g., line numbers vs. body text)
+ * and stacked de-hyphenated lines without stretching into a single distorted box.
+ */
+data class OcrSegment(
+    val id: String,
+    val text: String,
+    val box: NormalizedBox,
+    val words: List<OcrWord> = emptyList(),
+) {
+    /** Null-safe access for legacy Gson-deserialized drafts where new fields may be null. */
+    @Suppress("USELESS_ELVIS")
+    fun safeWords(): List<OcrWord> = (words as List<OcrWord>?) ?: emptyList()
+}
+
 /** One OCR text line. [box] maps the line back to the page image. */
 data class OcrLine(
     val id: String,
     val text: String,
     val box: NormalizedBox,
-)
+    val words: List<OcrWord> = emptyList(),
+    val segments: List<OcrSegment> = emptyList(),
+    val isHeaderFooter: Boolean = false,
+) {
+    /** Null-safe access for legacy Gson-deserialized drafts where new fields may be null. */
+    @Suppress("USELESS_ELVIS")
+    fun safeWords(): List<OcrWord> = (words as List<OcrWord>?) ?: emptyList()
+
+    /** Null-safe access for legacy Gson-deserialized drafts where new fields may be null. */
+    @Suppress("USELESS_ELVIS")
+    fun safeSegments(): List<OcrSegment> = (segments as List<OcrSegment>?) ?: emptyList()
+}
 
 /**
  * One page of the working document.
  *
  * [imagePath] points to the flattened page image in app-private storage.
  * [widthPt] and [heightPt] are the PDF page dimensions in points.
- * [layoutFallback] means line positions are no longer reliable (lines were merged
- * or split heavily). The exporter then lays the text in a clean single column.
+ * [layoutFallback] is kept for backward compatibility with existing drafts.
+ * Overlay layout computes fallback per line/segment rather than discarding
+ * every valid box on the page.
  */
 data class PdfPage(
     val index: Int,
@@ -80,6 +116,10 @@ enum class CleanupAction(val title: String, val description: String) {
     FIX_ENCODING_LIGATURES(
         title = "Fix Encoding/Ligatures",
         description = "Repair ligatures, broken accents, and odd spacing characters.",
+    ),
+    AUTO_CLEAN(
+        title = "Auto-Clean (Offline)",
+        description = "Detect headers/footers, normalize OCR artifacts, and self-correct rare typos across the document.",
     ),
 }
 
