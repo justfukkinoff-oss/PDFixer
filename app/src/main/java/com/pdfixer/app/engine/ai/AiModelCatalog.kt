@@ -5,6 +5,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.pdfixer.app.domain.model.AiModelInfo
+import com.pdfixer.app.domain.model.AiReasoningLevel
 
 /**
  * Pure helpers for OpenAI-compatible AI providers: URL shapes, model list
@@ -90,12 +91,25 @@ object AiModelCatalog {
                 ?: obj.longOrNull("output_token_limit")
                 ?: topProvider?.longOrNull("max_completion_tokens")
             val supportsImage = parseImageSupport(obj, architecture)
+            val reasoning = obj.get("reasoning") as? JsonObject
+            val supportedEfforts = (reasoning?.get("supported_efforts") as? JsonArray)
+                ?.mapNotNull { element ->
+                    if (element.isJsonPrimitive && element.asJsonPrimitive.isString) element.asString.lowercase() else null
+                }
+                ?.filter { it.isNotBlank() }
+            val mandatory = reasoning?.get("mandatory")
+                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
+            val supportsMaxTokens = reasoning?.get("supports_max_tokens")
+                ?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isBoolean }?.asBoolean
             result[id] = AiModelInfo(
                 id = id,
                 name = obj.stringOrNull("name") ?: obj.stringOrNull("display_name") ?: "",
                 contextTokens = context?.takeIf { it > 0 }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
                 maxOutputTokens = maxOutput?.takeIf { it > 0 }?.coerceAtMost(Int.MAX_VALUE.toLong())?.toInt(),
                 supportsImage = supportsImage,
+                supportedEfforts = supportedEfforts,
+                reasoningMandatory = mandatory,
+                supportsReasoningMaxTokens = supportsMaxTokens,
             )
         }
         return result.values.toList()
@@ -211,6 +225,76 @@ object AiModelCatalog {
         val inputTokens = minOf(inputTokensByContext, inputTokensByOutput)
         val chars = (inputTokens * CHARS_PER_TOKEN).toInt()
         return chars.coerceIn(MIN_CHUNK_CHARS, MAX_CHUNK_CHARS)
+    }
+
+    private val EFFORT_RANK = mapOf(
+        "none" to 0,
+        "minimal" to 1,
+        "low" to 2,
+        "medium" to 3,
+        "high" to 4,
+        "xhigh" to 5,
+        "max" to 5,
+    )
+
+    /**
+     * Picks the closest effort word a model accepts for the chosen level.
+     * Returns null when the level is the model default (send no field).
+     *
+     * Models that always think (for example GLM 5.3) get their lowest
+     * supported level for Off, Low, and Medium.
+     */
+    fun resolveReasoningEffort(
+        level: AiReasoningLevel,
+        info: AiModelInfo? = null,
+        model: String = "",
+    ): String? {
+        if (level == AiReasoningLevel.DEFAULT) return null
+        val name = normalize(model)
+        if (name.startsWith("glm-5.3") || name.startsWith("glm-5.4")) {
+            return if (level == AiReasoningLevel.HIGH) "high" else "low"
+        }
+        val supported = info?.supportedEfforts
+            ?.map { it.lowercase() }
+            ?.filter { it in EFFORT_RANK }
+            ?.distinct()
+            .orEmpty()
+        if (supported.isNotEmpty()) {
+            if (level == AiReasoningLevel.OFF) {
+                if ("none" in supported && info?.reasoningMandatory != true) return "none"
+                return supported.filter { it != "none" }.minByOrNull { EFFORT_RANK.getValue(it) } ?: "none"
+            }
+            val target = EFFORT_RANK[level.effort] ?: 3
+            val positive = supported.filter { it != "none" }
+            if (positive.isEmpty()) return "none"
+            return positive.minWith(
+                compareBy({ kotlin.math.abs(EFFORT_RANK.getValue(it) - target) }, { EFFORT_RANK.getValue(it) }),
+            )
+        }
+        return level.effort
+    }
+
+    /** Token budget for providers that cap thinking with reasoning.max_tokens. */
+    fun reasoningBudgetFor(level: AiReasoningLevel): Int? = when (level) {
+        AiReasoningLevel.DEFAULT -> null
+        AiReasoningLevel.OFF -> 128
+        AiReasoningLevel.LOW -> 512
+        AiReasoningLevel.MEDIUM -> 2_048
+        AiReasoningLevel.HIGH -> 8_192
+    }
+
+    /** True when a model accepts a reasoning budget but no effort words. */
+    fun usesReasoningBudget(info: AiModelInfo?): Boolean {
+        if (info == null) return false
+        return info.supportsReasoningMaxTokens == true && info.supportedEfforts.isNullOrEmpty()
+    }
+
+    /** True when a model always thinks and accepts no reasoning level or budget. */
+    fun reasoningFixed(info: AiModelInfo?): Boolean {
+        if (info == null) return false
+        return info.reasoningMandatory == true &&
+            info.supportedEfforts.isNullOrEmpty() &&
+            info.supportsReasoningMaxTokens != true
     }
 
     /** True when a 400 reply means the model does not accept reasoning_effort. */

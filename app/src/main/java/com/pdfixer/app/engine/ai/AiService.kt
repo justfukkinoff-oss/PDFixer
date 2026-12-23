@@ -5,6 +5,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
 import com.pdfixer.app.domain.model.AiModelInfo
+import com.pdfixer.app.domain.model.AiReasoningLevel
 import com.pdfixer.app.domain.model.AiSettings
 import com.pdfixer.app.domain.model.RuleRecipe
 import kotlinx.coroutines.CancellationException
@@ -61,6 +62,7 @@ interface AiService {
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit = {},
+        modelInfo: AiModelInfo? = null,
     ): List<RuleRecipe>
 
     /**
@@ -75,6 +77,7 @@ interface AiService {
         apiKey: String,
         instruction: String? = null,
         onProgress: (Int) -> Unit = {},
+        modelInfo: AiModelInfo? = null,
     ): List<String>
 
     /**
@@ -90,6 +93,7 @@ interface AiService {
         apiKey: String,
         onProgress: (Int) -> Unit = {},
         onStream: (AiStreamUpdate) -> Unit = {},
+        modelInfo: AiModelInfo? = null,
     ): String
 
     /** Sends one page image, with its prompt and OCR text first, to a vision-capable model. */
@@ -101,10 +105,11 @@ interface AiService {
         apiKey: String,
         onProgress: (Int) -> Unit = {},
         onStream: (AiStreamUpdate) -> Unit = {},
+        modelInfo: AiModelInfo? = null,
     ): String
 
     /** Sends a tiny request to check the endpoint, model and key. */
-    suspend fun testConnection(settings: AiSettings, apiKey: String): String
+    suspend fun testConnection(settings: AiSettings, apiKey: String, modelInfo: AiModelInfo? = null): String
 }
 
 class OpenAiCompatibleAiService(
@@ -177,6 +182,7 @@ class OpenAiCompatibleAiService(
         settings: AiSettings,
         apiKey: String,
         onProgress: (Int) -> Unit,
+        modelInfo: AiModelInfo?,
     ): List<RuleRecipe> {
         val userText = buildString {
             append("Instruction: ").append(instruction.trim()).append("\n\n")
@@ -190,6 +196,7 @@ class OpenAiCompatibleAiService(
             userText = userText,
             images = emptyList(),
             onProgress = onProgress,
+            modelInfo = modelInfo,
         )
         return AiRuleParser.parseRules(reply)
     }
@@ -201,6 +208,7 @@ class OpenAiCompatibleAiService(
         apiKey: String,
         instruction: String?,
         onProgress: (Int) -> Unit,
+        modelInfo: AiModelInfo?,
     ): List<String> {
         val userText = buildString {
             val focus = instruction?.trim().orEmpty()
@@ -217,6 +225,7 @@ class OpenAiCompatibleAiService(
             userText = userText,
             images = listOfNotNull(pageImageJpeg),
             onProgress = onProgress,
+            modelInfo = modelInfo,
         )
         return AiRuleParser.parseCleanedLines(reply)
     }
@@ -228,6 +237,7 @@ class OpenAiCompatibleAiService(
         apiKey: String,
         onProgress: (Int) -> Unit,
         onStream: (AiStreamUpdate) -> Unit,
+        modelInfo: AiModelInfo?,
     ): String {
         val userText = buildString {
             append("What to fix: ").append(instruction.trim()).append("\n\n")
@@ -242,6 +252,7 @@ class OpenAiCompatibleAiService(
             images = emptyList(),
             onProgress = onProgress,
             onStream = onStream,
+            modelInfo = modelInfo,
         )
     }
 
@@ -253,6 +264,7 @@ class OpenAiCompatibleAiService(
         apiKey: String,
         onProgress: (Int) -> Unit,
         onStream: (AiStreamUpdate) -> Unit,
+        modelInfo: AiModelInfo?,
     ): String {
         val userText = buildString {
             append("Look at the attached page image.\n\n")
@@ -272,11 +284,12 @@ class OpenAiCompatibleAiService(
             images = listOf(pageImageJpeg),
             onProgress = onProgress,
             onStream = onStream,
+            modelInfo = modelInfo,
         )
         return AiRuleParser.parseDescription(reply)
     }
 
-    override suspend fun testConnection(settings: AiSettings, apiKey: String): String {
+    override suspend fun testConnection(settings: AiSettings, apiKey: String, modelInfo: AiModelInfo?): String {
         val reply = chat(
             settings = settings,
             apiKey = apiKey,
@@ -284,6 +297,7 @@ class OpenAiCompatibleAiService(
             userText = "Reply with exactly: OK",
             images = emptyList(),
             quick = true,
+            modelInfo = modelInfo,
         )
         return reply.trim().take(120).ifEmpty { "OK" }
     }
@@ -295,6 +309,7 @@ class OpenAiCompatibleAiService(
         userText: String,
         images: List<ByteArray>,
         quick: Boolean = false,
+        modelInfo: AiModelInfo? = null,
         onProgress: (Int) -> Unit = {},
         onStream: (AiStreamUpdate) -> Unit = {},
     ): String {
@@ -317,7 +332,7 @@ class OpenAiCompatibleAiService(
         }
 
         val payload = buildChatPayload(model, systemPrompt, userText, images)
-        applyProviderOptions(payload, url.host, model)
+        applyProviderOptions(payload, url.host, model, settings.reasoningLevel, modelInfo)
         var fallbackUsed = false
         var fieldRetries = 0
         var httpRetries = 0
@@ -346,12 +361,36 @@ class OpenAiCompatibleAiService(
             } catch (e: OutOfMemoryError) {
                 throw AiException("The phone ran low on memory while sending this request. Close other apps and try again.")
             } catch (e: HttpFailure) {
-                if (e.code == 400 && fieldRetries < 2) {
+                if (e.code == 400 && fieldRetries < 3) {
                     // Some providers reject optional fields. Drop the field and
-                    // retry once so a provider quirk never blocks every call.
+                    // retry so a provider quirk never blocks every call.
+                    if (payload.has("reasoning") &&
+                        AiModelCatalog.looksLikeReasoningFieldError(e.body)
+                    ) {
+                        val reasoning = payload.get("reasoning") as? JsonObject
+                        val effort = reasoning?.get("effort")
+                            ?.takeIf { it.isJsonPrimitive }?.asString
+                        if (effort == "none" && reasoning != null) {
+                            // Models that must think reject Off. Use their lowest
+                            // normal level before giving up on the field.
+                            reasoning.addProperty("effort", "low")
+                            fieldRetries += 1
+                            continue
+                        }
+                        payload.remove("reasoning")
+                        fieldRetries += 1
+                        continue
+                    }
                     if (payload.has("reasoning_effort") &&
                         AiModelCatalog.looksLikeReasoningFieldError(e.body)
                     ) {
+                        val current = payload.get("reasoning_effort")
+                        val value = if (current != null && current.isJsonPrimitive) current.asString else ""
+                        if (value == "none") {
+                            payload.addProperty("reasoning_effort", "low")
+                            fieldRetries += 1
+                            continue
+                        }
                         payload.remove("reasoning_effort")
                         fieldRetries += 1
                         continue
@@ -413,7 +452,10 @@ class OpenAiCompatibleAiService(
             if (text.isNotBlank()) {
                 throw AiTruncatedException("The AI reply stopped at the model's output limit before it finished.")
             }
-            throw AiException("The AI used its whole reply limit before writing an answer. Pick a faster model or a model with a larger output limit.")
+            if (result.thinking.isNotBlank()) {
+                throw AiException("The AI used its whole reply limit on reasoning before writing an answer. Lower the reasoning level in AI settings, or pick another model.")
+            }
+            throw AiException("The AI used its whole reply limit before writing an answer. Lower the reasoning level in AI settings, or pick a model with a larger output limit.")
         }
         if (reason in BLOCKED_FINISH_REASONS) {
             throw AiException("The AI provider blocked this reply ($reason).")
@@ -483,32 +525,95 @@ class OpenAiCompatibleAiService(
     }
 
     /**
-     * Adds optional fields that make known providers faster. Every field added
-     * here is removed again and retried if a provider answers HTTP 400.
+     * Adds optional fields that make known providers faster and keep reasoning
+     * models from spending their whole reply limit on thinking. Every field
+     * added here is removed again and retried if a provider answers HTTP 400.
      */
-    private fun applyProviderOptions(payload: JsonObject, host: String, model: String) {
+    internal fun applyProviderOptions(
+        payload: JsonObject,
+        host: String,
+        model: String,
+        reasoningLevel: AiReasoningLevel = AiReasoningLevel.DEFAULT,
+        modelInfo: AiModelInfo? = null,
+    ) {
         val name = model.lowercase().removePrefix("models/")
+        val lowerHost = host.lowercase()
         when {
-            host.equals("generativelanguage.googleapis.com", ignoreCase = true) -> {
+            lowerHost == "openrouter.ai" -> {
+                applyOpenRouterReasoning(payload, model, reasoningLevel, modelInfo)
+            }
+            lowerHost == "generativelanguage.googleapis.com" -> {
                 // Gemini maps reasoning_effort to thinking budget. Flash 2.5 can
                 // turn thinking off; Pro and 3+ use the lowest thinking level.
-                when {
-                    name.startsWith("gemini-2.5-flash") -> payload.addProperty("reasoning_effort", "none")
-                    name.startsWith("gemini-2.5-pro") || name.startsWith("gemini-3") || name.startsWith("gemini-4") ->
-                        payload.addProperty("reasoning_effort", "low")
+                val effort = if (reasoningLevel == AiReasoningLevel.DEFAULT) {
+                    when {
+                        name.startsWith("gemini-2.5-flash") -> "none"
+                        name.startsWith("gemini-2.5-pro") || name.startsWith("gemini-3") || name.startsWith("gemini-4") -> "low"
+                        else -> null
+                    }
+                } else {
+                    val chosen = AiModelCatalog.resolveReasoningEffort(reasoningLevel, modelInfo, model)
+                    if (chosen == "none" && !name.startsWith("gemini-2.5-flash")) "low" else chosen
                 }
+                if (effort != null) payload.addProperty("reasoning_effort", effort)
             }
-            host.equals("api.openai.com", ignoreCase = true) -> {
-                if (name.startsWith("gpt-5") || name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4")) {
-                    payload.addProperty("reasoning_effort", "low")
+            lowerHost == "api.openai.com" -> {
+                val effort = when {
+                    reasoningLevel == AiReasoningLevel.DEFAULT -> {
+                        if (name.startsWith("gpt-5") || name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4")) "low" else null
+                    }
+                    reasoningLevel == AiReasoningLevel.OFF -> {
+                        if (name.startsWith("o1") || name.startsWith("o3") || name.startsWith("o4")) "low" else "minimal"
+                    }
+                    else -> AiModelCatalog.resolveReasoningEffort(reasoningLevel, modelInfo, model)
                 }
+                if (effort != null) payload.addProperty("reasoning_effort", effort)
             }
-            host.equals("api.anthropic.com", ignoreCase = true) -> {
+            lowerHost == "api.anthropic.com" -> {
                 // The Anthropic compatibility layer requires max_tokens. Claude 4
                 // and 5 models accept up to 64K output tokens.
                 payload.addProperty("max_tokens", minOf(AiModelCatalog.estimateMaxOutputTokens(model), 64_000))
             }
+            reasoningLevel != AiReasoningLevel.DEFAULT -> {
+                val effort = AiModelCatalog.resolveReasoningEffort(reasoningLevel, modelInfo, model)
+                if (effort != null) payload.addProperty("reasoning_effort", effort)
+            }
         }
+    }
+
+    /**
+     * OpenRouter uses one `reasoning` object for every provider behind it.
+     * Models with effort levels get `reasoning.effort`. Models that only take
+     * a thinking budget (for example Nemotron Omni) get `reasoning.max_tokens`.
+     * Models that always think with no control (for example Flint 1.1) are left
+     * on their default, so the request cannot fail on an unused field.
+     */
+    private fun applyOpenRouterReasoning(
+        payload: JsonObject,
+        model: String,
+        level: AiReasoningLevel,
+        info: AiModelInfo?,
+    ) {
+        if (level == AiReasoningLevel.DEFAULT) return
+        val reasoning = JsonObject()
+        if (AiModelCatalog.usesReasoningBudget(info)) {
+            if (level == AiReasoningLevel.OFF) {
+                if (info?.reasoningMandatory == true) {
+                    reasoning.addProperty("max_tokens", AiModelCatalog.reasoningBudgetFor(AiReasoningLevel.OFF))
+                } else {
+                    reasoning.addProperty("enabled", false)
+                }
+            } else {
+                val budget = AiModelCatalog.reasoningBudgetFor(level) ?: return
+                reasoning.addProperty("max_tokens", budget)
+            }
+            payload.add("reasoning", reasoning)
+            return
+        }
+        if (AiModelCatalog.reasoningFixed(info)) return
+        val effort = AiModelCatalog.resolveReasoningEffort(level, info, model) ?: return
+        reasoning.addProperty("effort", effort)
+        payload.add("reasoning", reasoning)
     }
 
     /** Quick connection check timeout is shorter than a normal AI request. */
@@ -1022,7 +1127,7 @@ class OpenAiCompatibleAiService(
             Return every line of the page, including lines that needed no change.
         """.trimIndent()
 
-        private val FIX_TEXT_SYSTEM_PROMPT = """
+        internal val FIX_TEXT_SYSTEM_PROMPT = """
             You fix OCR text from PDF pages. Follow the user's instruction exactly.
             Return the COMPLETE text, every line in order, including lines that needed no change. Never summarize, shorten, translate, add commentary, or answer questions.
             Do not skip any page and do not leave a page marker without its full page text.

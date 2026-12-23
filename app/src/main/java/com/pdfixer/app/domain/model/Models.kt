@@ -181,20 +181,86 @@ data class SelectionInfo(
     val text: String,
 )
 
+/** How much thinking a provider model may do before it writes its answer. */
+enum class AiReasoningLevel(val label: String) {
+    DEFAULT("Model default"),
+    OFF("Off"),
+    LOW("Low"),
+    MEDIUM("Medium"),
+    HIGH("High");
+
+    /** OpenAI-style effort word for providers that accept top-level reasoning_effort. */
+    val effort: String?
+        get() = when (this) {
+            DEFAULT -> null
+            OFF -> "none"
+            LOW -> "low"
+            MEDIUM -> "medium"
+            HIGH -> "high"
+        }
+
+    companion object {
+        fun fromName(name: String?): AiReasoningLevel =
+            entries.firstOrNull { it.name == name } ?: DEFAULT
+    }
+}
+
+/** Where text fixes run: a provider API or a downloaded local GGUF model. */
+enum class AiTextBackend { PROVIDER, LOCAL }
+
 data class AiSettings(
+    val textBackend: AiTextBackend = AiTextBackend.PROVIDER,
     val endpoint: String = DEFAULT_ENDPOINT,
     val model: String = DEFAULT_MODEL,
+    val reasoningLevel: AiReasoningLevel = AiReasoningLevel.DEFAULT,
+    /** File name of the downloaded GGUF model used for text fixes. */
+    val localModel: String = "",
+    /** Provider endpoint for photo descriptions. Blank uses [endpoint]. */
+    val visionEndpoint: String = "",
     /** Model used only for photo and diagram descriptions. It must read images. */
     val visionModel: String = "",
     val hasKey: Boolean = false,
+    /** True when a separate API key is saved for the photo provider. */
+    val hasVisionKey: Boolean = false,
 ) {
-    /** Vision model to use. Falls back to the text model when none is set. */
-    val effectiveVisionModel: String get() = visionModel.trim().ifEmpty { model }
+    val usesLocalText: Boolean get() = textBackend == AiTextBackend.LOCAL
 
-    val providerName: String
-        get() = PROVIDERS.firstOrNull { it.endpoint.equals(endpoint.trim(), ignoreCase = true) }?.name ?: "Custom provider"
+    val effectiveVisionEndpoint: String
+        get() = visionEndpoint.trim().ifEmpty { endpoint.trim() }
+
+    /** Vision model to use. Falls back to the text model only when text uses a provider. */
+    val effectiveVisionModel: String
+        get() = visionModel.trim().ifEmpty { if (usesLocalText) "" else model.trim() }
+
+    val visionUsesTextProvider: Boolean
+        get() = effectiveVisionEndpoint.equals(endpoint.trim(), ignoreCase = true)
+
+    /** True when text fixes have a key (provider) or a downloaded model (local). */
+    val hasTextAccess: Boolean
+        get() = if (usesLocalText) localModel.isNotBlank() else hasKey
+
+    /** True when photo descriptions have a vision model and a provider key to call. */
+    val hasVisionAccess: Boolean
+        get() = effectiveVisionModel.isNotBlank() &&
+            if (visionUsesTextProvider) (hasKey || hasVisionKey) else hasVisionKey
+
+    val providerName: String get() = providerNameFor(endpoint)
+
+    val visionProviderName: String get() = providerNameFor(effectiveVisionEndpoint)
+
+    val textModelLabel: String
+        get() = if (usesLocalText) localModel.ifBlank { "No local model" } else model
+
+    /** Settings for a photo description call: its own endpoint and model. */
+    fun forVision(): AiSettings = copy(
+        endpoint = effectiveVisionEndpoint,
+        model = effectiveVisionModel,
+    )
 
     companion object {
+        fun providerNameFor(endpoint: String): String =
+            PROVIDERS.firstOrNull { it.endpoint.equals(endpoint.trim(), ignoreCase = true) }?.name ?: "Custom provider"
+
         const val DEFAULT_ENDPOINT = "https://api.openai.com/v1/chat/completions"
         const val DEFAULT_MODEL = "gpt-4o-mini"
         const val OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions"
@@ -234,6 +300,12 @@ data class AiModelInfo(
     val contextTokens: Int? = null,
     val maxOutputTokens: Int? = null,
     val supportsImage: Boolean? = null,
+    /** Effort words from the provider, highest first (for example max, high, low). */
+    val supportedEfforts: List<String>? = null,
+    /** True when the model always thinks and cannot turn reasoning off. */
+    val reasoningMandatory: Boolean? = null,
+    /** True when the provider accepts reasoning.max_tokens for this model. */
+    val supportsReasoningMaxTokens: Boolean? = null,
 )
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }

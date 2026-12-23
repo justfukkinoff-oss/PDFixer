@@ -10,8 +10,10 @@ import androidx.lifecycle.AndroidViewModel
 import com.pdfixer.app.data.DraftStore
 import com.pdfixer.app.domain.model.AiChunk
 import com.pdfixer.app.domain.model.AiModelInfo
+import com.pdfixer.app.domain.model.AiReasoningLevel
 import com.pdfixer.app.domain.model.AiSession
 import com.pdfixer.app.domain.model.AiSettings
+import com.pdfixer.app.domain.model.AiTextBackend
 import com.pdfixer.app.domain.model.ChunkStatus
 import com.pdfixer.app.domain.model.ExportFormat
 import com.pdfixer.app.domain.model.OcrLine
@@ -43,6 +45,8 @@ import com.pdfixer.app.engine.ai.AiService
 import com.pdfixer.app.engine.ai.AiStreamUpdate
 import com.pdfixer.app.engine.ai.AiTruncatedException
 import com.pdfixer.app.engine.ai.OpenAiCompatibleAiService
+import com.pdfixer.app.localai.LocalModelHub
+import com.pdfixer.app.localai.LocalTextService
 import com.pdfixer.app.ocr.MlKitOcrEngine
 import com.pdfixer.app.ocr.OcrEngine
 import com.pdfixer.app.pdf.PdfExporter
@@ -76,6 +80,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val ocrEngine: OcrEngine = MlKitOcrEngine()
     private val secureKeyStore = SecureKeyStore(application)
     private val aiService: AiService = OpenAiCompatibleAiService()
+    private val localTextService = LocalTextService()
     private val appPrefs = application.getSharedPreferences(SETTINGS_PREFS, Context.MODE_PRIVATE)
 
     private val _uiState: MutableStateFlow<UiState> = EditorSession.state
@@ -101,6 +106,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!EditorSession.initialized) {
             EditorSession.initialized = true
             EditorSession.app = application
+            LocalModelHub.init(application)
             initialize()
         }
     }
@@ -115,8 +121,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val endpoint = appPrefs.getString(KEY_ENDPOINT, null)?.takeIf { it.isNotBlank() } ?: AiSettings.DEFAULT_ENDPOINT
                 val model = appPrefs.getString(KEY_MODEL, null)?.takeIf { it.isNotBlank() } ?: AiSettings.DEFAULT_MODEL
                 val visionModel = appPrefs.getString(KEY_VISION_MODEL, null)?.takeIf { it.isNotBlank() }.orEmpty()
+                val visionEndpoint = appPrefs.getString(KEY_VISION_ENDPOINT, null)?.takeIf { it.isNotBlank() }.orEmpty()
+                val textBackend = runCatching {
+                    AiTextBackend.valueOf(appPrefs.getString(KEY_TEXT_BACKEND, null) ?: AiTextBackend.PROVIDER.name)
+                }.getOrDefault(AiTextBackend.PROVIDER)
+                val localModel = appPrefs.getString(KEY_LOCAL_MODEL, null)?.takeIf { it.isNotBlank() }.orEmpty()
+                val reasoningLevel = AiReasoningLevel.fromName(appPrefs.getString(KEY_REASONING_LEVEL, null))
                 val hasKey = runCatching { secureKeyStore.hasApiKey() }.getOrDefault(false)
-                val settings = AiSettings(endpoint = endpoint, model = model, visionModel = visionModel, hasKey = hasKey)
+                val hasVisionKey = runCatching { secureKeyStore.hasVisionKey() }.getOrDefault(false)
+                val settings = AiSettings(
+                    textBackend = textBackend,
+                    endpoint = endpoint,
+                    model = model,
+                    reasoningLevel = reasoningLevel,
+                    localModel = localModel,
+                    visionEndpoint = visionEndpoint,
+                    visionModel = visionModel,
+                    hasKey = hasKey,
+                    hasVisionKey = hasVisionKey,
+                )
                 val draft = runCatching { draftStore.loadDraft() }.getOrNull()
                 val themeName = appPrefs.getString(KEY_THEME, ThemeMode.DARK.name) ?: ThemeMode.DARK.name
                 val themeMode = runCatching { ThemeMode.valueOf(themeName) }.getOrDefault(ThemeMode.DARK)
@@ -1062,6 +1085,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Fix with AI: chat, streaming into the editor, retry of remaining parts
     // ---------------------------------------------------------------------
 
+    private fun textAiReady(settings: AiSettings): Boolean =
+        if (settings.usesLocalText) LocalModelHub.hasModel(settings.localModel) else settings.hasKey
+
+    private fun textsUnavailableMessage(settings: AiSettings): String = when {
+        settings.usesLocalText && settings.localModel.isNotBlank() ->
+            "The selected local model is not on this phone. Download it again in AI settings."
+        settings.usesLocalText -> "Download or pick a local model in AI settings first."
+        else -> "Add an AI key in AI settings first. Your key stays on this device."
+    }
+
+    private fun visionUnavailableMessage(settings: AiSettings): String = when {
+        settings.effectiveVisionModel.isBlank() ->
+            "Set a photo provider and vision model in AI settings first."
+        settings.visionUsesTextProvider && !settings.hasKey && !settings.hasVisionKey ->
+            "Add an AI key in AI settings first. Your key stays on this device."
+        !settings.hasVisionKey ->
+            "Add the API key for the photo provider in AI settings first."
+        else -> "Set a photo provider and vision model in AI settings first."
+    }
+
+    private fun modelInfoFor(settings: AiSettings, model: String): AiModelInfo? {
+        val state = _uiState.value
+        val endpoint = AiModelCatalog.chatUrlFor(settings.endpoint)
+        if (state.aiModelsEndpoint.isBlank() ||
+            !state.aiModelsEndpoint.equals(endpoint, ignoreCase = true)
+        ) {
+            return null
+        }
+        return state.aiModels.firstOrNull { it.id.equals(model.trim(), ignoreCase = true) }
+    }
+
     fun openAiChat() {
         _uiState.update { it.copy(aiChatOpen = true) }
     }
@@ -1082,7 +1136,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("Upload a PDF or type some text first.")
             return
         }
-        if (!state.aiSettings.hasKey) {
+        if (!textAiReady(state.aiSettings)) {
             val userId = nextChatId()
             val replyId = nextChatId()
             _uiState.update {
@@ -1093,9 +1147,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         AiChatMessage(
                             id = replyId,
                             role = ChatRole.ASSISTANT,
-                            text = "Add an AI key in AI settings first. Your key stays on this device.",
+                            text = textsUnavailableMessage(state.aiSettings),
                             isError = true,
-                            error = "No AI key saved yet.",
+                            error = if (state.aiSettings.hasTextAccess) "Local model file missing." else "AI is not set up yet.",
                         ),
                 )
             }
@@ -1108,12 +1162,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val userId = nextChatId()
         val assistantId = nextChatId()
         val baseText = state.editorText
-        val modelInfo = state.aiModels.firstOrNull { it.id.equals(state.aiSettings.model, ignoreCase = true) }
-        val maxChars = AiModelCatalog.maxFixChunkChars(
-            model = state.aiSettings.model,
-            contextTokens = modelInfo?.contextTokens,
-            maxOutputTokens = modelInfo?.maxOutputTokens,
-        )
+        val local = state.aiSettings.usesLocalText
+        val modelLabel = state.aiSettings.textModelLabel
+        val modelInfo = if (local) null else modelInfoFor(state.aiSettings, state.aiSettings.model)
+        val maxChars = if (local) {
+            AiModelCatalog.maxFixChunkChars(
+                model = "local",
+                contextTokens = LocalTextService.CONTEXT_TOKENS,
+                maxOutputTokens = LocalTextService.MAX_OUTPUT_TOKENS,
+            )
+        } else {
+            AiModelCatalog.maxFixChunkChars(
+                model = state.aiSettings.model,
+                contextTokens = modelInfo?.contextTokens,
+                maxOutputTokens = modelInfo?.maxOutputTokens,
+            )
+        }
         val chunkSpecs = DocumentTextCodec.sectionChunks(baseText, maxChars)
         if (chunkSpecs.isEmpty()) {
             postMessage("There is no text to fix yet.")
@@ -1131,7 +1195,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
             },
             status = SessionStatus.RUNNING,
-            model = state.aiSettings.model,
+            model = modelLabel,
             messageId = assistantId,
         )
         val partCount = chunkSpecs.size
@@ -1150,7 +1214,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     AiChatMessage(
                         id = assistantId,
                         role = ChatRole.ASSISTANT,
-                        text = "Fixing ${formatCount(baseText.length)} characters in $partWord with ${state.aiSettings.model}. Corrected text streams into the editor and saves as it arrives.",
+                        text = "Fixing ${formatCount(baseText.length)} characters in $partWord with $modelLabel. Corrected text streams into the editor and saves as it arrives.",
                         isStreaming = true,
                         progressLabel = "Starting part 1 of $partCount…",
                         completedChunks = 0,
@@ -1169,8 +1233,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         EditorSession.aiJob = EditorSession.scope.launch {
             try {
-                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
-                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val key = withContext(ioDispatcher) {
+                    if (state.aiSettings.usesLocalText) null else secureKeyStore.loadApiKey()
+                }
+                if (!state.aiSettings.usesLocalText && key == null) {
+                    throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                }
                 runAiSession(generation, assistantId, key)
             } catch (ce: CancellationException) {
                 if (generation == EditorSession.aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
@@ -1203,8 +1271,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("All parts are already corrected.")
             return
         }
-        if (!state.aiSettings.hasKey) {
-            postMessage("Add an AI key in AI settings first.")
+        if (!textAiReady(state.aiSettings)) {
+            postMessage(textsUnavailableMessage(state.aiSettings))
             return
         }
         EditorSession.aiGeneration += 1
@@ -1215,7 +1283,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             status = SessionStatus.RUNNING,
             error = null,
             messageId = assistantId,
-            model = state.aiSettings.model,
+            model = state.aiSettings.textModelLabel,
         )
         if (updatedSession != state.aiSession) {
             _uiState.update { it.copy(aiSession = updatedSession) }
@@ -1233,7 +1301,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             isError = false,
                             error = null,
                             canRetry = false,
-                            text = "Retrying $partWord for ${state.aiSettings.model}. Corrected text streams into the editor and saves as it arrives.",
+                            text = "Retrying $partWord for ${state.aiSettings.textModelLabel}. Corrected text streams into the editor and saves as it arrives.",
                             progressLabel = "Retrying $partWord…",
                             completedChunks = updatedSession.completedCount,
                             totalChunks = updatedSession.chunks.size,
@@ -1244,7 +1312,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 current.aiMessages + AiChatMessage(
                     id = assistantId,
                     role = ChatRole.ASSISTANT,
-                    text = "Retrying $partWord for ${state.aiSettings.model}.",
+                    text = "Retrying $partWord for ${state.aiSettings.textModelLabel}.",
                     isStreaming = true,
                     progressLabel = "Retrying $partWord…",
                     completedChunks = updatedSession.completedCount,
@@ -1267,8 +1335,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         AiRunService.start(app, "AI fix is running", "Retrying $partWord · finished parts are already saved.")
         EditorSession.aiJob = EditorSession.scope.launch {
             try {
-                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
-                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val key = withContext(ioDispatcher) {
+                    if (state.aiSettings.usesLocalText) null else secureKeyStore.loadApiKey()
+                }
+                if (!state.aiSettings.usesLocalText && key == null) {
+                    throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                }
                 runAiSession(generation, assistantId, key)
             } catch (ce: CancellationException) {
                 if (generation == EditorSession.aiGeneration) pauseAi(assistantId, "stopped. Retry sends only the remaining parts.")
@@ -1281,12 +1353,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun runAiSession(generation: Long, assistantId: Long, key: String) {
+    private suspend fun runAiSession(generation: Long, assistantId: Long, key: String?) {
         while (true) {
             currentCoroutineContext().ensureActive()
             if (generation != EditorSession.aiGeneration) return
             val state = _uiState.value
             val session = state.aiSession ?: return
+            val settings = state.aiSettings
             val index = session.chunks.indexOfFirst { it.status == ChunkStatus.PENDING }
             if (index < 0) break
             val chunk = session.chunks[index]
@@ -1331,16 +1404,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             var lastThinking = ""
             try {
-                val reply = aiService.fixText(
-                    text = chunk.originalText,
-                    instruction = session.instruction,
-                    settings = state.aiSettings,
-                    apiKey = key,
-                    onStream = { update ->
-                        lastThinking = update.thinking
-                        applyStreamUpdate(generation, assistantId, chunk, update, index, session.chunks.size)
-                    },
-                )
+                val onUpdate: (AiStreamUpdate) -> Unit = { update ->
+                    lastThinking = update.thinking
+                    applyStreamUpdate(generation, assistantId, chunk, update, index, session.chunks.size)
+                }
+                val reply = if (settings.usesLocalText) {
+                    localTextService.fixText(
+                        text = chunk.originalText,
+                        instruction = session.instruction,
+                        settings = settings,
+                        onStream = onUpdate,
+                    )
+                } else {
+                    val apiKey = key ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                    aiService.fixText(
+                        text = chunk.originalText,
+                        instruction = session.instruction,
+                        settings = settings,
+                        apiKey = apiKey,
+                        onStream = onUpdate,
+                        modelInfo = modelInfoFor(settings, settings.model),
+                    )
+                }
                 val fixed = AiRuleParser.parseCleanedText(reply)
                 val currentDoc = _uiState.value.editorText
                 val valid = DocumentTextCodec.keepsPageText(chunk.originalText, fixed)
@@ -1717,8 +1802,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("Pick at least one page to describe.")
             return
         }
-        if (!state.aiSettings.hasKey) {
-            postMessage("Add an AI key in AI settings first.")
+        if (!state.aiSettings.hasVisionAccess) {
+            postMessage(visionUnavailableMessage(state.aiSettings))
             return
         }
         val sections = DocumentTextCodec.parsePageSections(state.editorText)
@@ -1804,8 +1889,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             postMessage("All photo pages are already described.")
             return
         }
-        if (!state.aiSettings.hasKey) {
-            postMessage("Add an AI key in AI settings first.")
+        if (!state.aiSettings.hasVisionAccess) {
+            postMessage(visionUnavailableMessage(state.aiSettings))
             return
         }
         EditorSession.photoJob?.cancel()
@@ -1880,8 +1965,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun launchPhotoJob(generation: Long, assistantId: Long) {
         EditorSession.photoJob = EditorSession.scope.launch {
             try {
-                val key = withContext(ioDispatcher) { secureKeyStore.loadApiKey() }
-                    ?: throw AiException("No saved AI key could be read. Add it again in AI settings.")
+                val settings = _uiState.value.aiSettings
+                val key = withContext(ioDispatcher) {
+                    if (settings.visionUsesTextProvider) {
+                        val textKey = secureKeyStore.loadApiKey()
+                        if (textKey != null) textKey else secureKeyStore.loadVisionKey()
+                    } else {
+                        secureKeyStore.loadVisionKey()
+                    }
+                } ?: throw AiException("No saved API key could be read for the photo provider. Add it again in AI settings.")
                 runPhotoSession(generation, assistantId, key)
             } catch (ce: CancellationException) {
                 if (generation == EditorSession.aiGeneration) {
@@ -1945,16 +2037,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     "Could not read the image for page ${item.pageIndex}. Close other apps to free memory, then retry.",
                 )
             var lastThinking = ""
+            val visionSettings = state.aiSettings.forVision().copy(model = visionModel)
             val reply = aiService.describeImage(
                 pageImageJpeg = jpeg,
                 instruction = session.instruction,
                 pageText = page.lines.joinToString("\n") { it.text },
-                settings = state.aiSettings.copy(model = visionModel),
+                settings = visionSettings,
                 apiKey = key,
                 onStream = { update ->
                     lastThinking = update.thinking
                     applyPhotoStreamUpdate(generation, assistantId, index, session.items.size, update)
                 },
+                modelInfo = modelInfoFor(visionSettings, visionModel),
             )
             val description = AiRuleParser.parseDescription(reply)
             val currentDoc = _uiState.value.editorText
@@ -2174,48 +2268,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // ---------------------------------------------------------------------
 
     fun saveAiSettings(
-        endpoint: String,
-        model: String,
-        visionModel: String,
-        apiKey: String?,
-        removeKey: Boolean,
+        newSettings: AiSettings,
+        textApiKey: String?,
+        removeTextKey: Boolean,
+        visionApiKey: String?,
+        removeVisionKey: Boolean,
     ) {
-        val cleanEndpoint = endpoint.trim()
-        val cleanModel = model.trim()
-        val cleanVisionModel = visionModel.trim()
-        val url = runCatching { URL(cleanEndpoint) }.getOrNull()
-        if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
-            postMessage("Enter a valid https:// AI endpoint.")
-            return
+        val usingLocal = newSettings.usesLocalText
+        val cleanEndpoint = newSettings.endpoint.trim()
+        val cleanModel = newSettings.model.trim()
+        val cleanVisionEndpoint = newSettings.visionEndpoint.trim()
+        val cleanLocalModel = newSettings.localModel.trim()
+        if (!usingLocal) {
+            val url = runCatching { URL(cleanEndpoint) }.getOrNull()
+            if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+                postMessage("Enter a valid https:// AI endpoint.")
+                return
+            }
+            if (cleanModel.isEmpty()) {
+                postMessage("Enter a model name.")
+                return
+            }
+        } else {
+            if (cleanLocalModel.isEmpty()) {
+                postMessage("Download or pick a local model first.")
+                return
+            }
+            if (!LocalModelHub.hasModel(cleanLocalModel)) {
+                postMessage("The picked local model is not on this phone. Download it again.")
+                return
+            }
         }
-        if (cleanModel.isEmpty()) {
-            postMessage("Enter a model name.")
-            return
+        if (cleanVisionEndpoint.isNotEmpty()) {
+            val url = runCatching { URL(cleanVisionEndpoint) }.getOrNull()
+            if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
+                postMessage("Enter a valid https:// URL for the photo provider.")
+                return
+            }
         }
-        val newKey = apiKey?.trim().orEmpty()
+        val newKey = textApiKey?.trim().orEmpty()
+        val newVisionKey = visionApiKey?.trim().orEmpty()
         EditorSession.scope.launch {
             val result = withContext(ioDispatcher) {
                 runCatching {
-                    if (removeKey) {
+                    if (removeTextKey) {
                         secureKeyStore.clearApiKey()
                     } else if (newKey.isNotEmpty()) {
                         secureKeyStore.saveApiKey(newKey)
                     }
-                    appPrefs.edit()
-                        .putString(KEY_ENDPOINT, cleanEndpoint)
-                        .putString(KEY_MODEL, cleanModel)
-                        .putString(KEY_VISION_MODEL, cleanVisionModel)
-                        .apply()
-                    AiSettings(
-                        endpoint = cleanEndpoint,
+                    if (removeVisionKey) {
+                        secureKeyStore.clearVisionKey()
+                    } else if (newVisionKey.isNotEmpty()) {
+                        secureKeyStore.saveVisionKey(newVisionKey)
+                    }
+                    val stored = newSettings.copy(
+                        endpoint = if (usingLocal) cleanEndpoint else AiModelCatalog.chatUrlFor(cleanEndpoint),
                         model = cleanModel,
-                        visionModel = cleanVisionModel,
+                        localModel = cleanLocalModel,
+                        visionEndpoint = if (cleanVisionEndpoint.isEmpty()) "" else AiModelCatalog.chatUrlFor(cleanVisionEndpoint),
+                        visionModel = newSettings.visionModel.trim(),
                         hasKey = secureKeyStore.hasApiKey(),
+                        hasVisionKey = secureKeyStore.hasVisionKey(),
                     )
+                    appPrefs.edit()
+                        .putString(KEY_TEXT_BACKEND, stored.textBackend.name)
+                        .putString(KEY_ENDPOINT, stored.endpoint)
+                        .putString(KEY_MODEL, stored.model)
+                        .putString(KEY_REASONING_LEVEL, stored.reasoningLevel.name)
+                        .putString(KEY_LOCAL_MODEL, stored.localModel)
+                        .putString(KEY_VISION_ENDPOINT, stored.visionEndpoint)
+                        .putString(KEY_VISION_MODEL, stored.visionModel)
+                        .apply()
+                    stored
                 }
             }
             result.onSuccess { settings ->
-                val endpointChanged = !_uiState.value.aiSettings.endpoint.trim().equals(cleanEndpoint, ignoreCase = true)
+                val endpointChanged = !_uiState.value.aiSettings.endpoint.trim().equals(settings.endpoint, ignoreCase = true)
                 _uiState.update {
                     it.copy(
                         aiSettings = settings,
@@ -2227,10 +2355,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         aiModelsLoading = if (endpointChanged) false else it.aiModelsLoading,
                     )
                 }
+                val hadNewKey = newKey.isNotEmpty() || newVisionKey.isNotEmpty()
                 postMessage(
                     when {
-                        removeKey -> "AI key removed from this device."
-                        newKey.isNotEmpty() -> "AI settings and key saved safely."
+                        removeTextKey && removeVisionKey -> "Saved API keys removed from this device."
+                        removeTextKey -> "Text API key removed from this device."
+                        removeVisionKey -> "Photo provider API key removed from this device."
+                        hadNewKey -> "AI settings and keys saved safely."
                         else -> "AI settings saved."
                     },
                 )
@@ -2241,7 +2372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Loads the provider's model list so the user can search and pick a model. */
-    fun fetchAiModels(endpointText: String, apiKey: String?) {
+    fun fetchAiModels(endpointText: String, apiKey: String?, useVisionKey: Boolean = false) {
         val endpoint = AiModelCatalog.chatUrlFor(endpointText)
         val url = runCatching { URL(endpoint) }.getOrNull()
         if (url == null || url.protocol != "https" || url.host.isNullOrBlank()) {
@@ -2253,7 +2384,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(aiModelsLoading = true, aiModelsError = null) }
             try {
                 val key = withContext(ioDispatcher) {
-                    apiKey?.trim()?.takeIf { it.isNotEmpty() } ?: secureKeyStore.loadApiKey()
+                    val typed = apiKey?.trim()?.takeIf { it.isNotEmpty() }
+                    if (typed != null) {
+                        typed
+                    } else if (useVisionKey) {
+                        val sameAsText = AiModelCatalog.chatUrlFor(endpointText).equals(
+                            AiModelCatalog.chatUrlFor(_uiState.value.aiSettings.endpoint),
+                            ignoreCase = true,
+                        )
+                        secureKeyStore.loadVisionKey() ?: if (sameAsText) secureKeyStore.loadApiKey() else null
+                    } else {
+                        secureKeyStore.loadApiKey()
+                    }
                 } ?: throw AiException("Enter your API key first so PDFixer can load the model list.")
                 val models = aiService.listModels(endpoint, key)
                 _uiState.update {
@@ -2284,7 +2426,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** Tests the endpoint, model and key typed in AI settings. Nothing is saved. */
-    fun testAiConnection(endpointText: String, modelText: String, apiKey: String?) {
+    fun testAiConnection(
+        endpointText: String,
+        modelText: String,
+        apiKey: String?,
+        reasoningLevel: AiReasoningLevel = AiReasoningLevel.DEFAULT,
+        useVisionKey: Boolean = false,
+    ) {
         val endpoint = endpointText.trim()
         val model = modelText.trim()
         val url = runCatching { URL(endpoint) }.getOrNull()
@@ -2301,11 +2449,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(aiTesting = true, aiTestStatus = null) }
             try {
                 val key = withContext(ioDispatcher) {
-                    apiKey?.trim()?.takeIf { it.isNotEmpty() } ?: secureKeyStore.loadApiKey()
+                    val typed = apiKey?.trim()?.takeIf { it.isNotEmpty() }
+                    if (typed != null) {
+                        typed
+                    } else if (useVisionKey) {
+                        val sameAsText = AiModelCatalog.chatUrlFor(endpoint).equals(
+                            AiModelCatalog.chatUrlFor(_uiState.value.aiSettings.endpoint),
+                            ignoreCase = true,
+                        )
+                        secureKeyStore.loadVisionKey() ?: if (sameAsText) secureKeyStore.loadApiKey() else null
+                    } else {
+                        secureKeyStore.loadApiKey()
+                    }
                 } ?: throw AiException("Enter an API key first.")
+                val testSettings = AiSettings(endpoint = endpoint, model = model, reasoningLevel = reasoningLevel, hasKey = true)
                 val reply = aiService.testConnection(
-                    settings = AiSettings(endpoint = endpoint, model = model, hasKey = true),
+                    settings = testSettings,
                     apiKey = key,
+                    modelInfo = modelInfoFor(testSettings, model),
                 )
                 _uiState.update {
                     it.copy(aiTesting = false, aiTestStatus = "Connection works. Model replied: ${reply.take(80)}")
@@ -2373,6 +2534,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_ENDPOINT = "ai_endpoint"
         private const val KEY_MODEL = "ai_model"
         private const val KEY_VISION_MODEL = "ai_vision_model"
+        private const val KEY_VISION_ENDPOINT = "ai_vision_endpoint"
+        private const val KEY_TEXT_BACKEND = "ai_text_backend"
+        private const val KEY_LOCAL_MODEL = "ai_local_model"
+        private const val KEY_REASONING_LEVEL = "ai_reasoning_level"
         private const val KEY_THEME = "theme_mode"
         private const val MAX_HISTORY = 25
         private const val MAX_HISTORY_CHARS = 4_000_000L

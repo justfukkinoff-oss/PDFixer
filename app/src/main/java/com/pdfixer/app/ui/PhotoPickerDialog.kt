@@ -80,7 +80,7 @@ fun PhotoPickerDialog(
         confirmButton = {
             Button(
                 onClick = { viewModel.startPhotoDescriptions(selected.toList(), instruction) },
-                enabled = state.aiSettings.hasKey && count > 0 && instruction.isNotBlank(),
+                enabled = state.aiSettings.hasVisionAccess && count > 0 && instruction.isNotBlank(),
             ) {
                 Text(if (count == 0) "Describe pages" else "Describe $count ${if (count == 1) "page" else "pages"}")
             }
@@ -92,7 +92,7 @@ fun PhotoPickerDialog(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-            if (!state.aiSettings.hasKey) {
+            if (!state.aiSettings.hasVisionAccess) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(12.dp),
@@ -103,7 +103,7 @@ fun PhotoPickerDialog(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            text = "Add an AI key in AI settings to describe photos.",
+                            text = "Set a photo provider, API key, and vision model in AI settings to describe photos.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.weight(1f),
@@ -113,7 +113,8 @@ fun PhotoPickerDialog(
                 }
             }
             Text(
-                text = "Vision model: $visionModel" + if (state.aiSettings.visionModel.isBlank()) " (same as text model)" else "",
+                text = "Vision model: ${visionModel.ifBlank { "not set" }} · provider: ${state.aiSettings.visionProviderName}" +
+                    if (state.aiSettings.visionModel.isBlank() && !state.aiSettings.usesLocalText) " (same as text model)" else "",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.primary,
@@ -168,7 +169,7 @@ fun PhotoPickerDialog(
                 modifier = Modifier.fillMaxWidth(),
             )
             Text(
-                text = "Only the page images you pick are sent to ${state.aiSettings.providerName}. Finished pages are saved one by one and never sent again on retry.",
+                text = "Only the page images you pick are sent to ${state.aiSettings.visionProviderName}. Finished pages are saved one by one and never sent again on retry.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

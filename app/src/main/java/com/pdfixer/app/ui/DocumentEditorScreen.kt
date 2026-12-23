@@ -364,7 +364,8 @@ fun DocumentEditorScreen(
                     SpellcheckBar(count = spellSuspects.size, onDisable = viewModel::toggleSpellcheck)
                 }
                 if (state.hasDocument && !state.importing && !state.aiRunning &&
-                    photoCandidates.isNotEmpty() && !photoBannerDismissed
+                    photoCandidates.isNotEmpty() && !photoBannerDismissed &&
+                    state.aiSettings.hasVisionAccess
                 ) {
                     PhotoHintBanner(
                         count = photoCandidates.size,
@@ -450,8 +451,8 @@ fun DocumentEditorScreen(
             AiSettingsDialog(
                 settings = state.aiSettings,
                 onDismiss = { showAiSettings = false },
-                onSave = { endpoint, model, visionModel, apiKey, removeKey ->
-                    viewModel.saveAiSettings(endpoint, model, visionModel, apiKey, removeKey)
+                onSave = { settings, textKey, removeTextKey, visionKey, removeVisionKey ->
+                    viewModel.saveAiSettings(settings, textKey, removeTextKey, visionKey, removeVisionKey)
                 },
                 models = state.aiModels,
                 modelsLoading = state.aiModelsLoading,

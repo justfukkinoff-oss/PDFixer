@@ -139,11 +139,7 @@ fun AiChatOverlay(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = if (state.aiSettings.hasKey) {
-                            "${state.aiSettings.providerName} · text: ${state.aiSettings.model} · photos: ${state.aiSettings.effectiveVisionModel}"
-                        } else {
-                            "No AI key saved yet"
-                        },
+                        text = aiSummary(state),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -159,7 +155,7 @@ fun AiChatOverlay(
             }
             HorizontalDivider()
 
-            if (!state.aiSettings.hasKey) {
+            if (!state.aiSettings.hasTextAccess) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(14.dp),
@@ -177,13 +173,13 @@ fun AiChatOverlay(
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            text = "Add your own AI key to use Fix with AI. Manual editing, OCR, and export work without AI.",
+                            text = "Add your own AI key or download a local model to use Fix with AI. Manual editing, OCR, and export work without AI.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSecondaryContainer,
                             modifier = Modifier.weight(1f),
                         )
                         Spacer(Modifier.width(8.dp))
-                        Button(onClick = onOpenSettings) { Text("Add key") }
+                        Button(onClick = onOpenSettings) { Text("AI settings") }
                     }
                 }
             }
@@ -350,7 +346,7 @@ fun AiChatOverlay(
                                 viewModel.sendAiInstruction(text)
                             }
                         },
-                        enabled = input.isNotBlank() && state.aiSettings.hasKey,
+                        enabled = input.isNotBlank() && state.aiSettings.hasTextAccess,
                         modifier = Modifier.height(56.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp),
                     ) {
@@ -404,6 +400,22 @@ private fun ChatEmptyHint() {
     }
 }
 
+private fun aiSummary(state: UiState): String {
+    val settings = state.aiSettings
+    val textLabel = when {
+        settings.usesLocalText -> "Local: " + settings.localModel.ifBlank { "no model" }
+        settings.hasKey -> "${settings.providerName} · text: ${settings.model}"
+        else -> "Text AI not set up"
+    }
+    val visionLabel = if (settings.effectiveVisionModel.isBlank()) {
+        "photos: not set"
+    } else {
+        val provider = if (settings.visionUsesTextProvider) "" else " (${settings.visionProviderName})"
+        "photos: ${settings.effectiveVisionModel}$provider"
+    }
+    return "$textLabel · $visionLabel"
+}
+
 @Composable
 private fun PhotoDescribeCard(
     state: UiState,
@@ -441,8 +453,8 @@ private fun PhotoDescribeCard(
                     Text(
                         text = if (!state.hasDocument) {
                             "Upload a PDF first."
-                        } else if (!state.aiSettings.hasKey) {
-                            "Add an AI key, then send page images to your vision model."
+                        } else if (!state.aiSettings.hasVisionAccess) {
+                            "Set a photo provider and vision model in AI settings, then send page images to the vision model."
                         } else {
                             "Send page images to $visionModel and add the description to each page as searchable text."
                         },
@@ -452,9 +464,9 @@ private fun PhotoDescribeCard(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            if (!state.aiSettings.hasKey) {
+            if (!state.aiSettings.hasVisionAccess) {
                 Button(onClick = onOpenSettings, modifier = Modifier.fillMaxWidth()) {
-                    Text("Add AI key to describe photos")
+                    Text("Set up photo provider in AI settings")
                 }
             } else {
                 FilledTonalButton(
