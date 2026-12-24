@@ -274,7 +274,7 @@ object AutoCleanEngine {
         return DeterministicOutcome(out, normalizedTokens, borderPipesRemoved, numericSwapsFixed)
     }
 
-    private data class TokenFix(
+    internal data class TokenFix(
         val text: String,
         val normalized: Int,
         val pipeRemoved: Int,
