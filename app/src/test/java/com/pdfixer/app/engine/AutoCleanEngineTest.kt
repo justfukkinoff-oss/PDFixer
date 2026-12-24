@@ -12,9 +12,6 @@ import org.junit.Test
 
 class AutoCleanEngineTest {
 
-    private fun word(id: String, text: String, left: Float, top: Float, right: Float, bottom: Float, conf: Float? = 0.98f) =
-        OcrWord(id = id, text = text, box = NormalizedBox(left, top, right, bottom), confidence = conf)
-
     private fun pageWithLines(index: Int, lines: List<OcrLine>) = PdfPage(
         index = index,
         imagePath = "/tmp/page_$index.jpg",
@@ -137,8 +134,8 @@ class AutoCleanEngineTest {
                         "Xyzzy foo",
                         box,
                         words = listOf(
-                            word("p1-w0", "Xyzzy", box, conf = 0.40f),
-                            word("p1-w1", "foo", box, conf = 0.99f),
+                            OcrWord("p1-w0", "Xyzzy", box, confidence = 0.40f),
+                            OcrWord("p1-w1", "foo", box, confidence = 0.99f),
                         ),
                     ),
                 ),
@@ -151,8 +148,8 @@ class AutoCleanEngineTest {
                         "xyzzy bar",
                         box,
                         words = listOf(
-                            word("p2-w0", "xyzzy", box, conf = 0.50f),
-                            word("p2-w1", "bar", box, conf = 0.99f),
+                            OcrWord("p2-w0", "xyzzy", box, confidence = 0.50f),
+                            OcrWord("p2-w1", "bar", box, confidence = 0.99f),
                         ),
                     ),
                 ),
