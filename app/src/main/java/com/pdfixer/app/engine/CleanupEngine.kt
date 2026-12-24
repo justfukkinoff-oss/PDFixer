@@ -230,14 +230,19 @@ object CleanupEngine {
                 merges += 1
                 i += 1
             }
-            if (merges > 0) changed += merges
-            out += source[i - merges].copy(
-                text = currentText,
-                // Keep the primary anchor box (first line's height) instead of a double-tall union.
-                box = source[i - merges].box,
-                words = currentWords,
-                segments = currentSegments,
-            )
+            val firstLine = source[i - merges]
+            if (merges == 0 && currentText == firstLine.text) {
+                out += firstLine
+            } else {
+                if (merges > 0) changed += merges
+                out += firstLine.copy(
+                    text = currentText,
+                    // Keep the primary anchor box (first line's height) instead of a double-tall union.
+                    box = firstLine.box,
+                    words = currentWords,
+                    segments = currentSegments,
+                )
+            }
             i += 1
         }
         return LineTransformResult(out, changed)

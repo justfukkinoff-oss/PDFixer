@@ -93,7 +93,8 @@ class SedPackTest {
         )
         val outcome = CleanupEngine.applyRecipes(pages, loaded.recipes)
         assertEquals("Together", outcome.pages[0].text())
-        assertTrue(outcome.pages[0].layoutFallback)
+        assertFalse(outcome.pages[0].layoutFallback)
+        assertEquals(pages[0].lines[0].box, outcome.pages[0].lines[0].box)
     }
 
     @Test

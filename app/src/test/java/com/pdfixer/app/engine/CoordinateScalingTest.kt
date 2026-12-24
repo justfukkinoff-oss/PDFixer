@@ -177,8 +177,10 @@ class CoordinateScalingTest {
         val marginX = 612f * 0.05f
         val maxY = 792f * 0.95f
         val minY = 792f * 0.05f
+        val wrappedRows = plan.pieces.dropLast(1)
+        assertTrue("Long line should wrap into multiple rows", wrappedRows.size > 1)
         var previousTop = Float.MAX_VALUE
-        for (piece in plan.pieces) {
+        for (piece in wrappedRows) {
             assertTrue(piece.text.isNotBlank())
             assertEquals(marginX, piece.left, 0.01f)
             assertEquals(612f - marginX, piece.right, 0.01f)

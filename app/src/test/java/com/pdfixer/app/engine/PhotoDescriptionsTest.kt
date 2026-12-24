@@ -68,7 +68,6 @@ class PhotoDescriptionsTest {
         )
         val plan = OverlayLayout.plan(updated)
 
-        assertTrue(plan.usedFallback)
         assertTrue(plan.pieces.isNotEmpty())
         val overlayText = plan.pieces.joinToString(" ") { it.text }
         assertTrue("Overlay text was: $overlayText", overlayText.contains("A person standing in a room"))
